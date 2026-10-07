@@ -170,6 +170,7 @@ const apiKeys = ref<ApiKey[]>([])
 const apiKeyUsageStats = ref<Record<string, BatchApiKeyUsageStats>>({})
 const allGroups = ref<AdminGroup[]>([])
 const loading = ref(false)
+let requestVersion = 0
 const updatingKeyIds = ref(new Set<number>())
 const groupSelectorKeyId = ref<number | null>(null)
 const showUsageModal = ref(false)
@@ -192,34 +193,40 @@ const setGroupButtonRef = (keyId: number, el: Element | ComponentPublicInstance 
   }
 }
 
-const load = async () => {
-  if (!props.user) return
-  loading.value = true
-  groupButtonRefs.value.clear()
-  apiKeyUsageStats.value = {}
-  try {
-    const res = await adminAPI.users.getUserApiKeys(props.user.id)
-    apiKeys.value = res.items || []
-    void loadUsageStats()
-  } catch (error) {
-    console.error('Failed to load API keys:', error)
-  } finally {
-    loading.value = false
-  }
-}
-
-const loadUsageStats = async () => {
+const loadUsageStats = async (version = requestVersion) => {
   const ids = apiKeys.value.map((key) => key.id)
   if (ids.length === 0) {
-    apiKeyUsageStats.value = {}
+    if (version === requestVersion) apiKeyUsageStats.value = {}
     return
   }
   try {
     const res = await adminAPI.dashboard.getBatchApiKeysUsage(ids)
-    apiKeyUsageStats.value = res.stats || {}
+    if (version === requestVersion) apiKeyUsageStats.value = res.stats || {}
   } catch (error) {
+    if (version !== requestVersion) return
     console.error('Failed to load API key usage stats:', error)
     apiKeyUsageStats.value = {}
+  }
+}
+
+const load = async () => {
+  if (!props.user) return
+  const userId = props.user.id
+  const version = ++requestVersion
+  apiKeys.value = []
+  loading.value = true
+  groupButtonRefs.value.clear()
+  apiKeyUsageStats.value = {}
+  try {
+    const res = await adminAPI.users.getUserApiKeys(userId)
+    if (version !== requestVersion) return
+    apiKeys.value = res.items || []
+    void loadUsageStats(version)
+  } catch (error) {
+    if (version !== requestVersion) return
+    console.error('Failed to load API keys:', error)
+  } finally {
+    if (version === requestVersion) loading.value = false
   }
 }
 
@@ -265,7 +272,6 @@ const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
   updatingKeyIds.value.add(key.id)
   try {
     const result = await adminAPI.apiKeys.updateApiKeyGroup(key.id, newGroupId)
-    // Update local data
     const idx = apiKeys.value.findIndex((k) => k.id === key.id)
     if (idx !== -1) {
       apiKeys.value[idx] = result.api_key
@@ -292,7 +298,6 @@ const handleKeyDown = (event: KeyboardEvent) => {
 const handleClickOutside = (event: MouseEvent) => {
   const target = event.target as HTMLElement
   if (dropdownRef.value && !dropdownRef.value.contains(target)) {
-    // Check if the click is on one of the group trigger buttons
     for (const el of groupButtonRefs.value.values()) {
       if (el.contains(target)) return
     }
@@ -328,14 +333,18 @@ const apiKeyStatusBadgeClass = (status: ApiKey['status']) => [
 const formatMoney = (value: number) => `$${value.toFixed(4)}`
 
 watch(
-  () => props.show,
-  (v) => {
-    if (v && props.user) {
-      load()
-      loadGroups()
+  () => [props.show, props.user?.id] as const,
+  ([show], _previous, onCleanup) => {
+    onCleanup(() => { requestVersion++ })
+    closeGroupSelector()
+    if (show && props.user) {
+      void load()
+      void loadGroups()
     } else {
-      closeGroupSelector()
       closeUsageModal()
+      apiKeys.value = []
+      apiKeyUsageStats.value = {}
+      loading.value = false
     }
   },
   { immediate: true }
@@ -345,7 +354,7 @@ watch(
   () => props.refreshToken,
   () => {
     if (props.show && props.user) {
-      load()
+      void load()
     }
   }
 )
@@ -358,5 +367,6 @@ onMounted(() => {
 onUnmounted(() => {
   document.removeEventListener('click', handleClickOutside)
   document.removeEventListener('keydown', handleKeyDown, true)
+  requestVersion++
 })
 </script>

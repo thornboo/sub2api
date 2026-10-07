@@ -9,6 +9,11 @@ describe('CSV serialization', () => {
     },
   )
 
+  it('leaves a lone dash unescaped while preserving formula protection for dash-prefixed values', () => {
+    expect(escapeCSVValue('-')).toBe('-')
+    expect(escapeCSVValue('-2+3')).toBe('"\'-2+3"')
+  })
+
   it('quotes separators and escapes embedded quotes', () => {
     expect(escapeCSVValue('Finance, "East"')).toBe('"Finance, ""East"""')
   })

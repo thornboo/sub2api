@@ -2,6 +2,7 @@ export function escapeCSVValue(value: unknown): string {
   if (value == null) return ''
   const raw = String(value)
   const escaped = raw.replace(/"/g, '""')
+  if (raw === '-') return raw
   if (/^[=+\-@\t\r]/.test(raw)) return `"'${escaped}"`
   if (/[,"\n\r]/.test(raw)) return `"${escaped}"`
   return raw

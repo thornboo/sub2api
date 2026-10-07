@@ -1,5 +1,5 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AdminUser, ApiKey } from '@/types'
 import UserApiKeysModal from '../UserApiKeysModal.vue'
@@ -35,6 +35,8 @@ vi.mock('@/stores/app', () => ({
   }),
 }))
 
+vi.mock('@/utils/format', () => ({ formatDateTime: (value: string) => value }))
+
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return {
@@ -45,10 +47,12 @@ vi.mock('vue-i18n', async () => {
   }
 })
 
-const user: AdminUser = {
-  id: 7,
-  username: 'target',
-  email: 'target@example.com',
+enableAutoUnmount(afterEach)
+
+const makeUser = (id = 7): AdminUser => ({
+  id,
+  username: id === 7 ? 'target' : `user${id}`,
+  email: id === 7 ? 'target@example.com' : `user${id}@example.com`,
   role: 'user',
   balance: 0,
   concurrency: 1,
@@ -60,9 +64,9 @@ const user: AdminUser = {
   created_at: '2026-06-01T00:00:00Z',
   updated_at: '2026-06-01T00:00:00Z',
   notes: '',
-}
+})
 
-const apiKey: ApiKey = {
+const makeApiKey = (overrides: Partial<ApiKey> = {}): ApiKey => ({
   id: 11,
   user_id: 7,
   key: 'sk-test-abcdefghijklmnopqrstuvwxyz',
@@ -90,6 +94,62 @@ const apiKey: ApiKey = {
   reset_5h_at: null,
   reset_1d_at: null,
   reset_7d_at: null,
+  ...overrides,
+})
+
+const apiKey = makeApiKey()
+
+function deferred<T = unknown>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+const keys = (id: number, name: string) => ({ items: [makeApiKey({ id, user_id: id, name })] })
+
+const globalStubs = {
+  BaseDialog: {
+    props: ['show', 'title'],
+    template: '<section v-if="show"><slot /></section>',
+  },
+  Icon: {
+    props: ['name'],
+    template: '<span class="icon">{{ name }}</span>',
+  },
+  GroupBadge: true,
+  GroupOptionItem: true,
+  AdminApiKeyUsageModal: {
+    props: ['show', 'user', 'apiKey'],
+    template: '<div v-if="show" data-test="admin-key-usage-modal" :data-api-key-id="apiKey?.id || \'\'">{{ apiKey?.name || user?.email }}</div>',
+  },
+}
+
+async function settle() {
+  await flushPromises()
+  await flushPromises()
+}
+
+function mountModal(props: Partial<InstanceType<typeof UserApiKeysModal>['$props']> = {}) {
+  return mount(UserApiKeysModal, {
+    props: {
+      show: true,
+      user: makeUser(),
+      ...props,
+    },
+    global: { stubs: globalStubs },
+  })
+}
+
+async function open() {
+  const wrapper = mountModal({ show: false, user: makeUser(1) })
+  await wrapper.setProps({ show: true })
+  return wrapper
+}
+
+async function switchUser(wrapper: VueWrapper) {
+  await wrapper.setProps({ show: false })
+  await wrapper.setProps({ show: true, user: makeUser(2) })
 }
 
 describe('UserApiKeysModal', () => {
@@ -98,6 +158,7 @@ describe('UserApiKeysModal', () => {
     getAllGroups.mockReset()
     getBatchApiKeysUsage.mockReset()
     updateApiKeyGroup.mockReset()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
 
     getUserApiKeys.mockResolvedValue({ items: [apiKey] })
     getAllGroups.mockResolvedValue([])
@@ -112,33 +173,14 @@ describe('UserApiKeysModal', () => {
     })
   })
 
-  it('opens an admin key usage modal from the API key list instead of navigating away', async () => {
-    const wrapper = mount(UserApiKeysModal, {
-      props: {
-        show: true,
-        user,
-      },
-      global: {
-        stubs: {
-          BaseDialog: {
-            props: ['show', 'title'],
-            template: '<section v-if="show"><slot /></section>',
-          },
-          Icon: {
-            props: ['name'],
-            template: '<span class="icon">{{ name }}</span>',
-          },
-          GroupBadge: true,
-          GroupOptionItem: true,
-          AdminApiKeyUsageModal: {
-            props: ['show', 'user', 'apiKey'],
-            template: '<div v-if="show" data-test="admin-key-usage-modal">{{ apiKey?.name || user?.email }}</div>',
-          },
-        },
-      },
-    })
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
 
-    await flushPromises()
+  it('opens an admin key usage modal from the API key list instead of navigating away', async () => {
+    const wrapper = mountModal()
+
+    await settle()
 
     expect(getUserApiKeys).toHaveBeenCalledWith(7)
     expect(getBatchApiKeysUsage).toHaveBeenCalledWith([11])
@@ -151,32 +193,9 @@ describe('UserApiKeysModal', () => {
   })
 
   it('opens user-wide usage details from the user API keys dialog header', async () => {
-    const wrapper = mount(UserApiKeysModal, {
-      props: {
-        show: true,
-        user,
-      },
-      global: {
-        stubs: {
-          BaseDialog: {
-            props: ['show', 'title'],
-            template: '<section v-if="show"><slot /></section>',
-          },
-          Icon: {
-            props: ['name'],
-            template: '<span class="icon">{{ name }}</span>',
-          },
-          GroupBadge: true,
-          GroupOptionItem: true,
-          AdminApiKeyUsageModal: {
-            props: ['show', 'user', 'apiKey'],
-            template: '<div v-if="show" data-test="admin-key-usage-modal" :data-api-key-id="apiKey?.id || \'\'">{{ user?.email }}</div>',
-          },
-        },
-      },
-    })
+    const wrapper = mountModal()
 
-    await flushPromises()
+    await settle()
 
     await wrapper.find('button[title="admin.users.viewUserUsageDetails"]').trigger('click')
 
@@ -186,36 +205,55 @@ describe('UserApiKeysModal', () => {
   })
 
   it('reloads API keys when the refresh token changes while open', async () => {
-    const wrapper = mount(UserApiKeysModal, {
-      props: {
-        show: true,
-        user,
-        refreshToken: 0,
-      },
-      global: {
-        stubs: {
-          BaseDialog: {
-            props: ['show', 'title'],
-            template: '<section v-if="show"><slot /></section>',
-          },
-          Icon: {
-            props: ['name'],
-            template: '<span class="icon">{{ name }}</span>',
-          },
-          GroupBadge: true,
-          GroupOptionItem: true,
-          AdminApiKeyUsageModal: true,
-        },
-      },
-    })
+    const wrapper = mountModal({ refreshToken: 0 })
 
-    await flushPromises()
+    await settle()
     expect(getUserApiKeys).toHaveBeenCalledTimes(1)
 
     await wrapper.setProps({ refreshToken: 1 })
-    await flushPromises()
+    await settle()
 
     expect(getUserApiKeys).toHaveBeenCalledTimes(2)
     expect(getUserApiKeys).toHaveBeenLastCalledWith(7)
+  })
+
+  it('does not display the previous user keys when the next load fails', async () => {
+    getUserApiKeys.mockResolvedValueOnce(keys(1, 'first-user-key')).mockRejectedValueOnce(new Error('unavailable'))
+    const wrapper = await open(); await settle()
+    expect(wrapper.text()).toContain('first-user-key')
+    await switchUser(wrapper); await settle()
+    expect(wrapper.text()).toContain('user2@example.com')
+    expect(wrapper.text()).not.toContain('first-user-key')
+  })
+
+  it('does not replace current keys with a late previous response', async () => {
+    const old = deferred<ReturnType<typeof keys>>()
+    getUserApiKeys.mockReturnValueOnce(old.promise).mockResolvedValueOnce(keys(2, 'current-user-key'))
+    const wrapper = await open()
+    await switchUser(wrapper); await settle()
+    old.resolve(keys(1, 'old-user-key')); await settle()
+    expect(wrapper.text()).toContain('current-user-key')
+    expect(wrapper.text()).not.toContain('old-user-key')
+  })
+
+  it('keeps the current request loading when an obsolete request fails', async () => {
+    const old = deferred<ReturnType<typeof keys>>(); const current = deferred<ReturnType<typeof keys>>()
+    getUserApiKeys.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise)
+    const wrapper = await open()
+    await switchUser(wrapper)
+    old.reject(new Error('obsolete')); await settle()
+    expect(wrapper.find('.animate-spin').exists()).toBe(true)
+    current.resolve(keys(2, 'current-user-key')); await settle()
+    expect(wrapper.text()).toContain('current-user-key')
+    expect(wrapper.find('.animate-spin').exists()).toBe(false)
+  })
+
+  it('loads keys when the selected user changes while the dialog is open', async () => {
+    getUserApiKeys.mockResolvedValueOnce(keys(1, 'first-user-key')).mockResolvedValueOnce(keys(2, 'second-user-key'))
+    const wrapper = await open(); await settle()
+    await wrapper.setProps({ user: makeUser(2) }); await settle()
+    expect(getUserApiKeys).toHaveBeenLastCalledWith(2)
+    expect(wrapper.text()).toContain('second-user-key')
+    expect(wrapper.text()).not.toContain('first-user-key')
   })
 })
