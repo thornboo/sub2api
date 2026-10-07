@@ -24,7 +24,7 @@
         class="min-w-[120px] flex-1 border-none bg-transparent text-sm text-stone-900 outline-none placeholder:text-stone-400 dark:text-stone-100"
         :placeholder="models.length === 0 ? placeholder : ''"
         @keydown.enter.prevent="addModel"
-        @keydown.tab.prevent="addModel"
+        @keydown.tab="handleTab"
         @keydown.delete="handleBackspace"
         @paste="handlePaste"
         @blur="addModel"
@@ -64,6 +64,12 @@ function addModel() {
     emit('update:models', [...props.models, val])
   }
   inputValue.value = ''
+}
+
+function handleTab(event: KeyboardEvent) {
+  if (!inputValue.value.trim()) return
+  event.preventDefault()
+  addModel()
 }
 
 function removeModel(idx: number) {

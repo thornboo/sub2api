@@ -461,6 +461,14 @@ func RegisterGatewayRoutes(
 		enforceMemberBudgetAnthropic,
 		requireGroupAnthropic,
 	}
+	rootRoute := func(method, path string, limit gin.HandlerFunc, handler gin.HandlerFunc) {
+		r.Handle(method, path, append([]gin.HandlerFunc{limit}, append(commonDirect[1:], handler)...)...)
+	}
+	for _, prefix := range []string{"/api/v3", "/v3", "/v1", ""} {
+		rootRoute(http.MethodPost, prefix+"/contents/generations/tasks", bodyLimit, withCompositeMemberGroups(h.OpenAIGateway.SeedanceTasks))
+		rootRoute(http.MethodGet, prefix+"/contents/generations/tasks/:task_id", bodyLimit, withCompositeMemberGroups(h.OpenAIGateway.SeedanceTasks))
+		rootRoute(http.MethodDelete, prefix+"/contents/generations/tasks/:task_id", bodyLimit, withCompositeMemberGroups(h.OpenAIGateway.SeedanceTasks))
+	}
 	r.POST("/responses", append(commonDirect, withCompositeMemberGroups(responsesHandler))...)
 	r.POST("/responses/*subpath", append(commonDirect, guardResponsesSubpath(withCompositeMemberGroups(responsesHandler)))...)
 	r.POST("/alpha/search", append([]gin.HandlerFunc{textBodyLimit}, append(commonDirect[1:], withCompositeMemberGroups(h.OpenAIGateway.AlphaSearch))...)...)

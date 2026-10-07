@@ -21,9 +21,10 @@ func completionRoundFixture() (*ModelSelfCheckService, *modelSelfCheckRoundRepoS
 		accounts: []ModelSelfCheckTargetAccount{{GroupID: 10, AccountID: 1, Platform: PlatformDeepseek}, {GroupID: 10, AccountID: 2, Platform: PlatformDeepseek}},
 	})
 	svc := NewModelSelfCheckService(repo)
+	modelMapping := map[string]any{"pro": "pro"}
 	svc.SetProbeDependencies(&modelSelfCheckAccountRepoStub{accounts: map[int64]*Account{
-		1: namedSelfCheckAccount(1, "C", PlatformDeepseek, 2, nil),
-		2: namedSelfCheckAccount(2, "B", PlatformDeepseek, 3, nil),
+		1: namedSelfCheckAccount(1, "C", PlatformDeepseek, 2, modelMapping),
+		2: namedSelfCheckAccount(2, "B", PlatformDeepseek, 3, modelMapping),
 	}}, nil)
 	return svc, repo
 }

@@ -51,15 +51,32 @@ func recordGrokMediaTask(ctx context.Context, upstreamRequestID string, accountI
 // upstream task. Status checks must never fail over to a different account,
 // because upstream task IDs are scoped to the original credential tenant.
 func (s *OpenAIGatewayService) SelectGrokMediaTaskAccount(ctx context.Context, accountID, groupID int64) (*AccountSelectionResult, error) {
+	return s.SelectMediaTaskAccount(ctx, accountID, groupID, PlatformGrok)
+}
+
+// SelectMediaTaskAccount returns only the account that created an async
+// upstream media task for the given provider platform. Status checks must never
+// fail over to a different account because upstream task IDs are scoped to the
+// original credential tenant.
+func (s *OpenAIGatewayService) SelectMediaTaskAccount(ctx context.Context, accountID, groupID int64, platform string, capabilities ...OpenAIEndpointCapability) (*AccountSelectionResult, error) {
 	if s == nil || s.accountRepo == nil || accountID <= 0 || groupID <= 0 {
 		return nil, ErrGrokMediaTaskNotFound
+	}
+	platform = strings.TrimSpace(platform)
+	if platform == "" {
+		platform = PlatformGrok
 	}
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil || account == nil {
 		return nil, ErrGrokMediaTaskNotFound
 	}
-	if account.Platform != PlatformGrok || account.DeletedAt != nil || account.Status != StatusActive || !accountBelongsToGroup(account, groupID) {
+	if account.Platform != platform || account.DeletedAt != nil || account.Status != StatusActive || !accountBelongsToGroup(account, groupID) {
 		return nil, ErrGrokMediaTaskNotFound
+	}
+	for _, capability := range capabilities {
+		if !account.SupportsOpenAIEndpointCapability(capability) {
+			return nil, ErrGrokMediaTaskNotFound
+		}
 	}
 	acquired, err := s.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)
 	if err != nil {

@@ -139,6 +139,7 @@ vi.mock('@/composables/useAutoRefresh', async () => {
         intervals: [30, 60, 120],
         setEnabled: vi.fn(),
         setInterval: vi.fn(),
+        resetCountdown: vi.fn(),
         start: vi.fn(),
         stop: vi.fn(),
       }

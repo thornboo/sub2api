@@ -665,7 +665,7 @@ async function reload(silent = false) {
   } finally {
     if (abortController === ctrl) {
       if (!silent) loading.value = false
-      countdown.value = autoRefresh.intervalSeconds.value
+      autoRefresh.resetCountdown()
       abortController = null
     }
   }
