@@ -173,15 +173,18 @@
                     </div>
 
                     <div
-                      v-if="maxReasoningMultiplier(card.pricingOptions[0])"
-                      class="mt-2 flex"
+                      v-if="reasoningEffortMultipliers(card.pricingOptions[0]).length"
+                      class="mt-2 flex flex-wrap gap-1"
                     >
                       <span
-                        data-testid="max-reasoning-multiplier"
+                        v-for="[effort, multiplier] in reasoningEffortMultipliers(card.pricingOptions[0])"
+                        :key="effort"
+                        data-testid="reasoning-effort-multiplier"
+                        :data-reasoning-effort="effort"
                         class="inline-flex items-center rounded-full border border-stone-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-stone-600 shadow-sm dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-stone-300"
-                        :title="t('modelPlaza.table.maxReasoningMultiplierHint', { multiplier: maxReasoningMultiplier(card.pricingOptions[0]) })"
+                        :title="t('modelPlaza.table.reasoningMultiplierHint', { effort, multiplier })"
                       >
-                        {{ t('modelPlaza.table.maxReasoningMultiplierBadge', { multiplier: maxReasoningMultiplier(card.pricingOptions[0]) }) }}
+                        {{ t('modelPlaza.table.reasoningMultiplierBadge', { effort, multiplier }) }}
                       </span>
                     </div>
 
@@ -291,15 +294,18 @@
                       </span>
                       <span class="ml-1 text-[9px] text-stone-400 dark:text-stone-500">{{ pricingUnit(card.pricingOptions[0]) }}</span>
                       <div
-                        v-if="maxReasoningMultiplier(card.pricingOptions[0])"
-                        class="mt-1 flex"
+                        v-if="reasoningEffortMultipliers(card.pricingOptions[0]).length"
+                        class="mt-1 flex flex-wrap gap-1"
                       >
                         <span
-                          data-testid="max-reasoning-multiplier"
+                          v-for="[effort, multiplier] in reasoningEffortMultipliers(card.pricingOptions[0])"
+                          :key="effort"
+                          data-testid="reasoning-effort-multiplier"
+                          :data-reasoning-effort="effort"
                           class="inline-flex items-center rounded-full border border-stone-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-stone-600 shadow-sm dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-stone-300"
-                          :title="t('modelPlaza.table.maxReasoningMultiplierHint', { multiplier: maxReasoningMultiplier(card.pricingOptions[0]) })"
+                          :title="t('modelPlaza.table.reasoningMultiplierHint', { effort, multiplier })"
                         >
-                          {{ t('modelPlaza.table.maxReasoningMultiplierBadge', { multiplier: maxReasoningMultiplier(card.pricingOptions[0]) }) }}
+                          {{ t('modelPlaza.table.reasoningMultiplierBadge', { effort, multiplier }) }}
                         </span>
                       </div>
                     </div>
@@ -411,6 +417,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import {
   BILLING_MODE_IMAGE,
   BILLING_MODE_TOKEN,
+  REASONING_EFFORT_LEVELS,
 } from '@/constants/channel'
 import type { GroupPlatform } from '@/types'
 import { useClipboard } from '@/composables/useClipboard'
@@ -570,11 +577,15 @@ function requestPrice(card: AvailableModelMarketplaceCard, pricing: UserSupporte
   return `${formatCompactRequestPrice(displayPrice(card, value, pricing))} ${props.pricingLabels.unitPerRequest}`
 }
 
-function maxReasoningMultiplier(pricing: UserSupportedModelPricing | null): string | null {
-  if (pricing?.billing_mode !== BILLING_MODE_TOKEN) return null
-  const multiplier = pricing.max_reasoning_effort_multiplier
-  if (typeof multiplier !== 'number' || !Number.isFinite(multiplier) || multiplier <= 0) return null
-  return Number(multiplier.toFixed(4)).toString()
+function reasoningEffortMultipliers(pricing: UserSupportedModelPricing | null): Array<[string, string]> {
+  const multipliers = pricing?.reasoning_effort_multipliers
+  if (!multipliers) return []
+  return REASONING_EFFORT_LEVELS.flatMap((effort) => {
+    const multiplier = multipliers[effort]
+    return typeof multiplier === 'number' && Number.isFinite(multiplier) && multiplier > 0
+      ? [[effort, Number(multiplier.toFixed(4)).toString()] as [string, string]]
+      : []
+  })
 }
 
 function displayPrice(

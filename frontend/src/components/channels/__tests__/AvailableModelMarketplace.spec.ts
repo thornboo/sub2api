@@ -535,31 +535,40 @@ describe('AvailableModelMarketplace', () => {
   })
 
 
-  it('shows token max reasoning multiplier without changing normal prices', () => {
-    const maxReasoningPricing = {
+  it('shows configured reasoning effort multipliers without changing normal prices', () => {
+    const reasoningPricing = {
       ...pricing,
-      max_reasoning_effort_multiplier: 2,
+      reasoning_effort_multipliers: { max: 2, none: 0.5, high: 1.5 },
     }
-    const maxReasoningCard: AvailableModelMarketplaceCard = {
+    const reasoningCard: AvailableModelMarketplaceCard = {
       ...cards[0],
-      pricingOptions: [maxReasoningPricing],
-      routes: cards[0].routes.map((route) => ({ ...route, pricing: maxReasoningPricing })),
+      pricingOptions: [reasoningPricing],
+      routes: cards[0].routes.map((route) => ({ ...route, pricing: reasoningPricing })),
     }
 
-    const wrapper = mountMarketplace({ cards: [maxReasoningCard] })
+    const wrapper = mountMarketplace({ cards: [reasoningCard] })
     const card = wrapper.get('[data-testid="available-model-card"]')
-    const badge = card.get('[data-testid="max-reasoning-multiplier"]')
+    const badges = card.findAll('[data-testid="reasoning-effort-multiplier"]')
 
-    expect(badge.text()).toBe('modelPlaza.table.maxReasoningMultiplierBadge:2')
-    expect(badge.attributes('title')).toBe('modelPlaza.table.maxReasoningMultiplierHint:2')
+    expect(badges.map(badge => badge.attributes('data-reasoning-effort'))).toEqual(['none', 'high', 'max'])
+    expect(badges.map(badge => badge.text())).toEqual([
+      'modelPlaza.table.reasoningMultiplierBadge:none:0.5',
+      'modelPlaza.table.reasoningMultiplierBadge:high:1.5',
+      'modelPlaza.table.reasoningMultiplierBadge:max:2',
+    ])
+    expect(badges.map(badge => badge.attributes('title'))).toEqual([
+      'modelPlaza.table.reasoningMultiplierHint:none:0.5',
+      'modelPlaza.table.reasoningMultiplierHint:high:1.5',
+      'modelPlaza.table.reasoningMultiplierHint:max:2',
+    ])
     expect(card.get('[data-testid="effective-input-price"]').text()).toBe('$0.8')
     expect(card.get('[data-testid="effective-output-price"]').text()).toBe('$4')
   })
 
-  it('does not show max reasoning multiplier without a positive token multiplier', () => {
+  it('does not show reasoning multipliers without a positive configured level', () => {
     const wrapper = mountMarketplace()
 
-    expect(wrapper.find('[data-testid="max-reasoning-multiplier"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="reasoning-effort-multiplier"]').exists()).toBe(false)
   })
 
   it.each([

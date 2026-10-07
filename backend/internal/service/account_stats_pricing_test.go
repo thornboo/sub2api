@@ -478,7 +478,7 @@ func TestTryModelFilePricing_Success(t *testing.T) {
 	require.InDelta(t, 0.2, *result, 1e-12)
 }
 
-func TestTryModelFilePricing_Fable51MaxEffortUsesTripleQuota(t *testing.T) {
+func TestTryModelFilePricing_Fable51HasNoImplicitReasoningMultiplier(t *testing.T) {
 	bs := newTestBillingServiceWithPrices(map[string]*ModelPricing{
 		"claude-fable-5-1": {InputPricePerToken: 0.001},
 	})
@@ -487,7 +487,7 @@ func TestTryModelFilePricing_Fable51MaxEffortUsesTripleQuota(t *testing.T) {
 	max := tryModelFilePricing(bs, "claude-fable-5-1", tokens, "", time.Time{}, "max")
 	require.NotNil(t, standard)
 	require.NotNil(t, max)
-	require.InDelta(t, *standard*3, *max, 1e-12)
+	require.Equal(t, *standard, *max)
 }
 
 func TestTryModelFilePricing_AppliesLongContextPricing(t *testing.T) {
@@ -1266,4 +1266,29 @@ func newTestChannelServiceForStats(t *testing.T, channel *Channel, groupID int64
 	cache.loadedAt = time.Now()
 	cs.cache.Store(cache)
 	return cs
+}
+
+func TestResolveAccountStatsCost_CustomRuleReasoningIgnoresCustomerTimePricing(t *testing.T) {
+	groupID := int64(10)
+	channel := &Channel{
+		ID: 1, Status: StatusActive, GroupIDs: []int64{groupID}, ApplyPricingToAccountStats: true,
+		ModelPricing: []ChannelModelPricing{{
+			Platform: PlatformAnthropic, Models: []string{"claude-fable-5-1"}, BillingMode: BillingModeToken,
+			InputPrice: testPtrFloat64(9),
+			TimePricing: &TimePricing{Enabled: true, Timezone: "UTC", DefaultLabel: "standard", Rules: []TimePricingRule{{
+				Label: "customer-window", StartTime: "08:00", EndTime: "16:00", Multiplier: 0.01,
+			}}},
+		}},
+		AccountStatsPricingRules: []AccountStatsPricingRule{{
+			AccountIDs: []int64{7}, Pricing: []ChannelModelPricing{{
+				Platform: PlatformAnthropic, Models: []string{"claude-fable-5-1"}, BillingMode: BillingModeToken,
+				InputPrice: testPtrFloat64(0.001), ReasoningEffortMultipliers: map[string]float64{"high": 1.5},
+			}},
+		}},
+	}
+	cs := newTestChannelServiceForStats(t, channel, groupID, PlatformAnthropic)
+	cost := resolveAccountStatsCost(context.Background(), cs, newTestBillingService(), 7, groupID, "claude-fable-5-1",
+		UsageTokens{InputTokens: 100}, 1, 999, "fast", time.Date(2026, 9, 18, 12, 0, 0, 0, time.UTC), "high")
+	require.NotNil(t, cost)
+	require.InDelta(t, 0.15, *cost, 1e-12)
 }

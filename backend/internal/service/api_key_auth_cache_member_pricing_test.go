@@ -487,3 +487,64 @@ func boolInt(ok bool, value int) int {
 	}
 	return 0
 }
+
+func TestAPIKeyAuthMemberRecordUsageBillsReasoningAndTimePricingThroughAtomicSettlement(t *testing.T) {
+	apiKey := authSnapshotLoadAndActivateMemberKey(t)
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true, UsageLogPersisted: true}}
+	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, &openAIUserGroupRateRepoStub{})
+	svc.billingService = NewBillingService(&config.Config{}, &PricingService{pricingData: map[string]*LiteLLMModelPricing{}})
+	pricing := ChannelModelPricing{
+		Platform: PlatformOpenAI, Models: []string{"gpt-6-astra"}, BillingMode: BillingModeToken,
+		InputPrice: testPtrFloat64(1e-6), OutputPrice: testPtrFloat64(2e-6),
+		ReasoningEffortMultipliers: map[string]float64{"high": 1.7},
+		TimePricing: &TimePricing{Enabled: true, Timezone: "UTC", DefaultLabel: "standard", Rules: []TimePricingRule{{
+			Label: "member-window", StartTime: "08:00", EndTime: "16:00", Multiplier: 0.5,
+		}}},
+	}
+	svc.channelService = newChannelServiceWithPricings(*apiKey.GroupID, []ChannelModelPricing{pricing})
+	svc.resolver = NewModelPricingResolver(svc.channelService, svc.billingService)
+	effort := "high"
+	ctx := context.WithValue(context.Background(), ctxkey.ActiveGroup, &ActiveGroupContext{
+		LogicalRequestID: "client:reasoning-time", AttemptID: "client:reasoning-time:g3:a1",
+		MemberID: *apiKey.MemberID, MemberVersion: apiKey.Member.Version, GroupID: *apiKey.GroupID,
+		Platform: apiKey.Group.Platform, RateMultiplier: apiKey.Group.RateMultiplier,
+		SubscriptionType: apiKey.Group.SubscriptionType, Endpoint: "/v1/responses",
+		RequestedModel: "gpt-6-astra", MappedModel: "gpt-6-astra", CandidateIndex: 0, AttemptNumber: 1,
+	})
+
+	err := svc.RecordUsage(ctx, &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID: "resp_member_reasoning_time", Usage: OpenAIUsage{InputTokens: 1000, OutputTokens: 100},
+			Model: "gpt-6-astra", ReasoningEffort: &effort, Duration: time.Second,
+		},
+		OriginalModel: "gpt-6-astra", ChannelMappedModel: "gpt-6-astra", InboundEndpoint: "/v1/responses", UpstreamEndpoint: "/v1/responses",
+		APIKey: apiKey, User: apiKey.User, Account: &Account{ID: 34, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
+		PricingAt: time.Date(2026, 9, 18, 12, 0, 0, 0, time.UTC),
+	})
+
+	require.NoError(t, err)
+	require.Zero(t, usageRepo.calls, "enterprise member usage is persisted atomically by the billing command")
+	require.Equal(t, 1, billingRepo.calls)
+	require.NotNil(t, billingRepo.lastCmd)
+	require.NotNil(t, billingRepo.lastCmd.MemberID)
+	require.Equal(t, *apiKey.MemberID, *billingRepo.lastCmd.MemberID)
+	require.Equal(t, "high", billingRepo.lastCmd.ReasoningEffort)
+	require.InDelta(t, 0.00102, billingRepo.lastCmd.MemberBudgetCost, 1e-12)
+	require.InDelta(t, 0.00102, billingRepo.lastCmd.BalanceCost, 1e-12)
+
+	log := billingRepo.lastCmd.UsageLog
+	require.NotNil(t, log)
+	require.NotNil(t, log.GroupID)
+	require.Equal(t, *apiKey.GroupID, *log.GroupID)
+	require.NotNil(t, log.ReasoningEffort)
+	require.Equal(t, "high", *log.ReasoningEffort)
+	require.InDelta(t, 0.00204, log.TotalCost, 1e-12)
+	require.InDelta(t, 0.00102, log.ActualCost, 1e-12)
+	require.InDelta(t, 0.5, log.RateMultiplier, 1e-12)
+	require.NotNil(t, log.ScheduleMeta)
+	require.NotNil(t, log.ScheduleMeta.TimePricingMultiplier)
+	require.InDelta(t, 0.5, *log.ScheduleMeta.TimePricingMultiplier, 1e-12)
+	require.Equal(t, "UTC", log.ScheduleMeta.TimePricingTimezone)
+	require.Equal(t, "member-window", log.ScheduleMeta.TimePricingLabel)
+}

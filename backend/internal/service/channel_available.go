@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 )
@@ -208,7 +209,6 @@ func (s *ChannelService) availableGroupModelPricing(group *Group, model string) 
 func (s *ChannelService) fillGlobalPricingFallback(models []SupportedModel) {
 	for i := range models {
 		if !pricingNeedsFallback(models[i].Pricing) {
-			models[i].Pricing = withDefaultMaxReasoningEffortMultiplier(models[i].Pricing, models[i].Name)
 			continue
 		}
 		existing := models[i].Pricing
@@ -216,19 +216,19 @@ func (s *ChannelService) fillGlobalPricingFallback(models []SupportedModel) {
 			existing = synthesizePricingFromLiteLLM(s.pricingService.GetModelPricing(models[i].Name), existing)
 		}
 		if !pricingNeedsFallback(existing) || (existing != nil && existing.BillingMode != "" && existing.BillingMode != BillingModeToken) {
-			models[i].Pricing = withDefaultMaxReasoningEffortMultiplier(existing, models[i].Name)
+			models[i].Pricing = existing
 			continue
 		}
-		models[i].Pricing = withDefaultMaxReasoningEffortMultiplier(
-			s.availableTokenBasePricing(models[i].Name, existing),
-			models[i].Name,
-		)
+		models[i].Pricing = s.availableTokenBasePricing(models[i].Name, existing)
 	}
 }
 
 // fillGlobalPricingFallback is retained for services that only have the
 // catalog pricing dependency. ChannelService uses the method above so it can
 // prefer the BillingService settlement basis when available.
+//
+// 当 pricingService 为 nil（测试场景），跳过价格回落。
+// 可用渠道与模型广场共用。
 func fillGlobalPricingFallback(pricingService *PricingService, models []SupportedModel) {
 	for i := range models {
 		if pricingService != nil && pricingNeedsFallback(models[i].Pricing) {
@@ -236,7 +236,6 @@ func fillGlobalPricingFallback(pricingService *PricingService, models []Supporte
 				models[i].Pricing = synthesizePricingFromLiteLLM(lp, models[i].Pricing)
 			}
 		}
-		models[i].Pricing = withDefaultMaxReasoningEffortMultiplier(models[i].Pricing, models[i].Name)
 	}
 }
 
@@ -302,23 +301,23 @@ func synthesizePricingFromLiteLLM(lp *LiteLLMModelPricing, existing *ChannelMode
 
 	if mode == BillingModeImage || mode == BillingModePerRequest {
 		return &ChannelModelPricing{
-			BillingMode:                  mode,
-			PerRequestPrice:              nonZeroPtr(lp.OutputCostPerImage),
-			ImageOutputPrice:             nonZeroPtr(lp.OutputCostPerImageToken),
-			InputPrice:                   nonZeroPtr(lp.InputCostPerToken),
-			OutputPrice:                  nonZeroPtr(lp.OutputCostPerToken),
-			MaxReasoningEffortMultiplier: maxReasoningEffortMultiplierFromPricing(existing),
+			BillingMode:                mode,
+			PerRequestPrice:            nonZeroPtr(lp.OutputCostPerImage),
+			ImageOutputPrice:           nonZeroPtr(lp.OutputCostPerImageToken),
+			InputPrice:                 nonZeroPtr(lp.InputCostPerToken),
+			OutputPrice:                nonZeroPtr(lp.OutputCostPerToken),
+			ReasoningEffortMultipliers: reasoningEffortMultipliersFromPricing(existing),
 		}
 	}
 	return &ChannelModelPricing{
-		BillingMode:                  mode,
-		InputPrice:                   nonZeroPtr(lp.InputCostPerToken),
-		OutputPrice:                  nonZeroPtr(lp.OutputCostPerToken),
-		CacheWritePrice:              nonZeroPtr(lp.CacheCreationInputTokenCost),
-		CacheWrite1hPrice:            nonZeroPtr(lp.CacheCreationInputTokenCostAbove1hr),
-		CacheReadPrice:               nonZeroPtr(lp.CacheReadInputTokenCost),
-		ImageOutputPrice:             nonZeroPtr(lp.OutputCostPerImageToken),
-		MaxReasoningEffortMultiplier: maxReasoningEffortMultiplierFromPricing(existing),
+		BillingMode:                mode,
+		InputPrice:                 nonZeroPtr(lp.InputCostPerToken),
+		OutputPrice:                nonZeroPtr(lp.OutputCostPerToken),
+		CacheWritePrice:            nonZeroPtr(lp.CacheCreationInputTokenCost),
+		CacheWrite1hPrice:          nonZeroPtr(lp.CacheCreationInputTokenCostAbove1hr),
+		CacheReadPrice:             nonZeroPtr(lp.CacheReadInputTokenCost),
+		ImageOutputPrice:           nonZeroPtr(lp.OutputCostPerImageToken),
+		ReasoningEffortMultipliers: reasoningEffortMultipliersFromPricing(existing),
 	}
 }
 
@@ -340,19 +339,16 @@ func synthesizePricingFromModelPricing(pricing *ModelPricing, existing *ChannelM
 	result.CacheReadPrice = float64ValuePtr(pricing.CacheReadPricePerToken)
 	result.ImageInputPrice = float64ValuePtr(pricing.ImageInputPricePerToken)
 	result.ImageOutputPrice = float64ValuePtr(pricing.ImageOutputPricePerToken)
-	if pricing.MaxReasoningEffortMultiplier != nil {
-		result.MaxReasoningEffortMultiplier = pricing.MaxReasoningEffortMultiplier
-	}
+	result.ReasoningEffortMultipliers = maps.Clone(pricing.ReasoningEffortMultipliers)
 	return result
 }
 
-func maxReasoningEffortMultiplierFromPricing(pricing *ChannelModelPricing) *float64 {
+func reasoningEffortMultipliersFromPricing(pricing *ChannelModelPricing) map[string]float64 {
 	if pricing == nil {
 		return nil
 	}
-	return pricing.MaxReasoningEffortMultiplier
+	return maps.Clone(pricing.ReasoningEffortMultipliers)
 }
-
 func nonZeroPtr(v float64) *float64 {
 	if v == 0 {
 		return nil
