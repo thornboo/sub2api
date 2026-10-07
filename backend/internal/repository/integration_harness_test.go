@@ -224,6 +224,7 @@ func cleanupCommittedUserFixtures(t testing.TB, ctx context.Context, includeGrou
 	t.Helper()
 
 	stmts := []string{
+		"TRUNCATE TABLE enterprise_member_audit_logs, enterprise_member_import_jobs, enterprise_members CASCADE",
 		"DELETE FROM usage_logs",
 		"DELETE FROM api_keys",
 		"DELETE FROM auth_identity_channels",

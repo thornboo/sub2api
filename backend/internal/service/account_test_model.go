@@ -7,12 +7,16 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 )
 
 // AccountTestUsesModelMapping reports whether the admin test picker should
 // treat account model_mapping as the source of testable models.
 func AccountTestUsesModelMapping(account *Account) bool {
 	if account == nil {
+		return false
+	}
+	if account.IsTypeSafe() {
 		return false
 	}
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
@@ -80,6 +84,8 @@ func defaultAccountTestModel(account *Account) string {
 		return "glm-4.7"
 	case PlatformDeepseek:
 		return "deepseek-v4-pro"
+	case PlatformTypeSafe:
+		return typesafe.JevLatestModel
 	default:
 		return claude.DefaultTestModel
 	}

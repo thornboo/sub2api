@@ -284,6 +284,8 @@ func RegisterGatewayRoutes(
 			}
 			h.Gateway.Messages(c)
 		}))
+		// System One carries only JSON text, so it uses the text body limit.
+		gateway.POST("/systemone", textBodyLimit, withCompositeMemberGroups(h.Gateway.SystemOne))
 		// /v1/messages/count_tokens: OpenAI uses Anthropic-compat bridge; other
 		// OpenAI-compatible platforms retain their provider-specific behavior.
 		gateway.POST("/messages/count_tokens", withCompositeMemberGroups(func(c *gin.Context) {

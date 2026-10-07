@@ -275,13 +275,15 @@ type EnterpriseMemberBudgetReconciliationResult struct {
 }
 
 type EnterpriseMemberBudgetEstimateInput struct {
-	RequestID      string
-	APIKey         *APIKey
-	RequestedModel string
-	Method         string
-	Endpoint       string
-	ContentType    string
-	Body           []byte
+	RequestID       string
+	APIKey          *APIKey
+	RequestedModel  string
+	Method          string
+	Endpoint        string
+	ContentType     string
+	Body            []byte
+	PricingAt       time.Time
+	ReasoningEffort string
 }
 
 const enterpriseMemberMaxOutputTokensUpperBound = 1_000_000
@@ -762,6 +764,18 @@ func (s *EnterpriseMemberBudgetService) estimateUpperBound(ctx context.Context, 
 	if count > enterpriseMemberMaxRequestCountUpperBound {
 		return 0, ErrEnterpriseMemberBudgetUnbounded
 	}
+	pricingAt := input.PricingAt
+	pricingAtKnown := !pricingAt.IsZero()
+	if !pricingAtKnown {
+		if openAIAt := OpenAIPricingAtFromContext(ctx); !openAIAt.IsZero() {
+			pricingAt = openAIAt
+			pricingAtKnown = true
+		} else if gatewayAt := GatewayTokenRequestPricingAtFromContext(ctx); !gatewayAt.IsZero() {
+			pricingAt = gatewayAt
+			pricingAtKnown = true
+		}
+	}
+	reasoningEffort := strings.TrimSpace(input.ReasoningEffort)
 
 	maxCost := 0.0
 	expandableInput := enterpriseMemberRequestMayExpandInput(input.Body)
@@ -816,7 +830,7 @@ func (s *EnterpriseMemberBudgetService) estimateUpperBound(ctx context.Context, 
 		groupCost := 0.0
 		for _, pricingModel := range pricingModels {
 			candidateCost := 0.0
-			resolved := s.pricingResolver.Resolve(ctx, PricingInput{Model: pricingModel, GroupID: &group.ID})
+			resolved := s.pricingResolver.Resolve(ctx, PricingInput{Model: pricingModel, GroupID: &group.ID, Group: group})
 			if resolved != nil {
 				modelOutputLimit := 0
 				if resolved.BasePricing != nil {
@@ -831,7 +845,15 @@ func (s *EnterpriseMemberBudgetService) estimateUpperBound(ctx context.Context, 
 					}
 					groupInputTokensUpper = max(groupInputTokensUpper, enterpriseMemberInputTokenUpperBound(modelInputLimit))
 				}
-				candidateCost = math.Max(candidateCost, resolvedPricingUpperBound(resolved, groupInputTokensUpper, outputTokens, count)*tokenMultiplier)
+				effectiveTokenMultiplier := tokenMultiplier
+				if resolved.Mode == BillingModeToken && resolved.TimePricing != nil && resolved.TimePricing.IsActive() {
+					if pricingAtKnown {
+						effectiveTokenMultiplier = resolved.TimePricing.MultiplierAt(effectivePricingAt(pricingAt)).Multiplier
+					} else {
+						effectiveTokenMultiplier = timePricingUpperBound(resolved.TimePricing)
+					}
+				}
+				candidateCost = math.Max(candidateCost, resolvedPricingUpperBound(resolved, groupInputTokensUpper, outputTokens, count)*effectiveTokenMultiplier*resolvedPricingReasoningUpperBound(resolved, reasoningEffort))
 			}
 			if strings.Contains(input.Endpoint, "/images/") {
 				candidateCost = math.Max(candidateCost, enterpriseMemberImageUpperBound(s.pricingResolver.billingService, pricingModel, group, count)*imageMultiplier)
@@ -1121,6 +1143,41 @@ func enterpriseMemberVideoUpperBound(billingService *BillingService, model strin
 	}
 	unitPrice := maxFloats(prices...)
 	return float64(count*durationSeconds) * unitPrice
+}
+
+func timePricingUpperBound(pricing *TimePricing) float64 {
+	if pricing == nil {
+		return 1
+	}
+	maxMultiplier := 1.0
+	if pricing.DefaultMultiplier != nil && *pricing.DefaultMultiplier > maxMultiplier && !math.IsNaN(*pricing.DefaultMultiplier) && !math.IsInf(*pricing.DefaultMultiplier, 0) {
+		maxMultiplier = *pricing.DefaultMultiplier
+	}
+	for i := range pricing.Rules {
+		multiplier := pricing.Rules[i].Multiplier
+		if multiplier > maxMultiplier && !math.IsNaN(multiplier) && !math.IsInf(multiplier, 0) {
+			maxMultiplier = multiplier
+		}
+	}
+	return maxMultiplier
+}
+
+func resolvedPricingReasoningUpperBound(resolved *ResolvedPricing, effort string) float64 {
+	if resolved == nil || resolved.BasePricing == nil {
+		return 1
+	}
+	multipliers := resolved.BasePricing.ReasoningEffortMultipliers
+	if strings.TrimSpace(effort) != "" {
+		return reasoningEffortBillingMultiplier(effort, multipliers)
+	}
+	maxMultiplier := 1.0
+	for effortName, multiplier := range multipliers {
+		if strings.TrimSpace(effortName) == "" || multiplier <= maxMultiplier || math.IsNaN(multiplier) || math.IsInf(multiplier, 0) {
+			continue
+		}
+		maxMultiplier = multiplier
+	}
+	return maxMultiplier
 }
 
 func resolvedPricingUpperBound(resolved *ResolvedPricing, inputTokens, outputTokens, count int) float64 {

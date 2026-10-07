@@ -3,7 +3,11 @@
 package repository
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,6 +89,66 @@ func (s *EmailCacheSuite) TestGetVerificationCode_JSONCorruption() {
 	_, err := s.cache.GetVerificationCode(s.ctx, "corrupted@example.com")
 	require.Error(s.T(), err, "expected error for corrupted JSON")
 	require.False(s.T(), errors.Is(err, redis.Nil), "expected decoding error, not redis.Nil")
+}
+
+func (s *EmailCacheSuite) TestConcurrentVerificationAttemptsRespectCap() {
+	email := "atomic-attempts@example.com"
+	require.NoError(s.T(), s.cache.SetVerificationCode(s.ctx, email,
+		&service.VerificationCodeData{Code: "123456", ExpiresAt: time.Now().Add(time.Minute)}, time.Minute))
+	svc := service.NewEmailService(nil, s.cache)
+	const callers = 30
+	var invalid, capped, unexpected atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			switch err := svc.VerifyCode(s.ctx, email, "000000"); {
+			case errors.Is(err, service.ErrInvalidVerifyCode):
+				invalid.Add(1)
+			case errors.Is(err, service.ErrVerifyCodeMaxAttempts):
+				capped.Add(1)
+			default:
+				unexpected.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	require.Zero(s.T(), unexpected.Load())
+	require.LessOrEqual(s.T(), invalid.Load(), int32(4))
+	require.Equal(s.T(), int32(callers), invalid.Load()+capped.Load())
+	require.ErrorIs(s.T(), svc.VerifyCode(s.ctx, email, "123456"), service.ErrVerifyCodeMaxAttempts)
+	ttl, err := s.rdb.PTTL(s.ctx, verifyCodeKey(email)+attemptsKeySuffix).Result()
+	require.NoError(s.T(), err)
+	require.Greater(s.T(), ttl, time.Duration(0))
+	require.LessOrEqual(s.T(), ttl, time.Minute)
+}
+
+func (s *EmailCacheSuite) TestConcurrentResetTokenConsumptionHasOneWinner() {
+	email, token := "atomic-reset@example.com", "test-only-reset-token"
+	sum := sha256.Sum256([]byte(token))
+	require.NoError(s.T(), s.cache.SetPasswordResetToken(s.ctx, email,
+		&service.PasswordResetTokenData{Token: hex.EncodeToString(sum[:])}, time.Minute))
+	svc := service.NewEmailService(nil, s.cache)
+	var winners, unexpected atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 30; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := svc.ConsumePasswordResetToken(s.ctx, email, token)
+			if err == nil {
+				winners.Add(1)
+			} else if !errors.Is(err, service.ErrInvalidResetToken) {
+				unexpected.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	require.Equal(s.T(), int32(1), winners.Load())
+	require.Zero(s.T(), unexpected.Load())
+	_, err := s.cache.GetPasswordResetToken(s.ctx, email)
+	require.ErrorIs(s.T(), err, redis.Nil)
 }
 
 func TestEmailCacheSuite(t *testing.T) {

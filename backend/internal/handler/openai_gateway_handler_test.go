@@ -1764,6 +1764,128 @@ func TestOpenAIResponsesWebSocket_PassthroughKeepsSessionRouteWhenChannelMapping
 		"mapping changes must take effect only after reconnecting")
 }
 
+func TestOpenAIResponsesWebSocket_PerTurnInflightRejectsSecondTurnBeforeUpstream(t *testing.T) {
+	cache := newHandlerInflightCache(0.000001)
+	runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
+		firstPayload:  `{"type":"response.create","model":"gpt-5.6-sol","input":"hi","max_output_tokens":1}`,
+		secondPayload: `{"type":"response.create","model":"gpt-5.6-sol","input":"expensive","max_output_tokens":1}`,
+		ingressMode:   service.OpenAIWSIngressModeDedicated,
+		inflightCache: cache,
+		configureConfig: func(cfg *config.Config) {
+			cfg.RunMode = config.RunModeStandard
+			cfg.Billing.InflightReservation.Enabled = true
+			cfg.Billing.InflightReservation.DefaultMaxTokens = 1
+			cfg.Billing.InflightReservation.MaxOutputTokens = 1
+			cfg.Billing.InflightReservation.TTLSeconds = 60
+		},
+		afterFirstUpstreamRequest: func(*service.ChannelService) error {
+			cache.mu.Lock()
+			cache.res["other-turn"] = 0.000001
+			cache.mu.Unlock()
+			return nil
+		},
+		secondTurnCloseExpected:       true,
+		secondTurnCloseReasonContains: "balance",
+	})
+}
+
+type openAIWSReservationCall struct {
+	amount    float64
+	pricingAt time.Time
+}
+
+type recordingHandlerInflightCache struct {
+	*handlerInflightCache
+	mu    sync.Mutex
+	calls []openAIWSReservationCall
+}
+
+func newRecordingHandlerInflightCache(balance float64) *recordingHandlerInflightCache {
+	return &recordingHandlerInflightCache{handlerInflightCache: newHandlerInflightCache(balance)}
+}
+
+func (m *recordingHandlerInflightCache) ReserveInflightBalance(ctx context.Context, userID int64, id string, amount, balance float64, ttl time.Duration) (bool, float64, error) {
+	pricingAt := service.OpenAIPricingAtFromContext(ctx)
+	m.mu.Lock()
+	m.calls = append(m.calls, openAIWSReservationCall{amount: amount, pricingAt: pricingAt})
+	m.mu.Unlock()
+	return m.handlerInflightCache.ReserveInflightBalance(ctx, userID, id, amount, balance, ttl)
+}
+
+func (m *recordingHandlerInflightCache) snapshotCalls() []openAIWSReservationCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]openAIWSReservationCall(nil), m.calls...)
+}
+
+func TestOpenAIResponsesWebSocket_PerTurnInflightUsesEffectiveReasoningAndFrozenPricing(t *testing.T) {
+	priceIn, priceOut := 1e-6, 2e-6
+	pricingMultiplier := 1.25
+	groupID := int64(4201)
+	group := &service.Group{
+		ID:                          groupID,
+		Platform:                    service.PlatformOpenAI,
+		Status:                      service.StatusActive,
+		RateMultiplier:              1,
+		ReasoningEffortMappings:     []service.ReasoningEffortMapping{{From: "low", To: "high"}},
+		MaxReasoningEffortOverLimit: service.ReasoningEffortOverLimitDowngrade,
+		ModelPricing: []service.ChannelModelPricing{{
+			Platform:                   service.PlatformOpenAI,
+			Models:                     []string{"gpt-inflight-rt"},
+			BillingMode:                service.BillingModeToken,
+			InputPrice:                 &priceIn,
+			OutputPrice:                &priceOut,
+			ReasoningEffortMultipliers: map[string]float64{"high": 7},
+			TimePricing:                &service.TimePricing{Enabled: true, Timezone: "UTC", DefaultMultiplier: &pricingMultiplier},
+		}},
+	}
+	rawPayload := `{"type":"response.create","model":"gpt-inflight-rt","stream":false,"input":"hello","max_output_tokens":100,"reasoning":{"effort":"low"}}`
+	lowInputTokens := len([]byte(rawPayload)) / 4
+	rawLowEstimate := (float64(lowInputTokens)*priceIn + 100*priceOut) * pricingMultiplier
+
+	for _, tc := range []struct {
+		name string
+		mode string
+	}{
+		{name: "dedicated", mode: service.OpenAIWSIngressModeDedicated},
+		{name: "ctxpool", mode: service.OpenAIWSIngressModeCtxPool},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := newRecordingHandlerInflightCache(100)
+			runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
+				firstPayload:            rawPayload,
+				secondPayload:           rawPayload,
+				ingressMode:             tc.mode,
+				inflightCache:           cache,
+				useModelPricingResolver: true,
+				group:                   group,
+				afterFirstUpstreamRequest: func(*service.ChannelService) error {
+					cache.mu.Lock()
+					cache.res["other-turn"] = 100
+					cache.mu.Unlock()
+					return nil
+				},
+				secondTurnCloseExpected:       true,
+				secondTurnCloseReasonContains: "balance",
+				configureConfig: func(cfg *config.Config) {
+					cfg.RunMode = config.RunModeStandard
+					cfg.Billing.InflightReservation.Enabled = true
+					cfg.Billing.InflightReservation.DefaultMaxTokens = 100
+					cfg.Billing.InflightReservation.MaxOutputTokens = 100
+					cfg.Billing.InflightReservation.TTLSeconds = 60
+				},
+			})
+
+			calls := cache.snapshotCalls()
+			require.Len(t, calls, 2, "each billable WS turn must reserve independently")
+			for _, call := range calls {
+				require.False(t, call.pricingAt.IsZero(), "reservation must see frozen PricingAt before admission")
+				require.Greater(t, call.amount, rawLowEstimate*5, "reservation must estimate the mapped high reasoning effort, not the raw low request")
+			}
+		})
+	}
+}
+
 func TestOpenAIResponsesWebSocket_CtxPoolTracksLockedMappingAndPreservesRequestedModel(t *testing.T) {
 	got := runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
 		firstPayload:       `{"type":"response.create","model":"gpt-5.6-sol","stream":false}`,
@@ -2104,6 +2226,9 @@ type openAIResponsesWSUsageLogCase struct {
 	billingModelSource        string
 	accountModelMapping       map[string]any
 	afterFirstUpstreamRequest func(channelSvc *service.ChannelService) error
+	configureConfig           func(*config.Config)
+	inflightCache             service.BillingCache
+	useModelPricingResolver   bool
 	// group 覆盖 apiKey.Group（分组级模型白名单测试用）；nil 保持原有无分组行为。
 	group *service.Group
 	// firstFrameCloseExpected：首帧即被拒（连接被 1008 关闭），不期待任何响应帧。
@@ -3145,6 +3270,9 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+	if tc.configureConfig != nil {
+		tc.configureConfig(cfg)
+	}
 
 	accountRepo := &openAIWSUsageHandlerAccountRepoStub{account: account}
 	usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, turnCount)}
@@ -3168,7 +3296,12 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		cfg.SimpleModeKeyRateLimitEnabled = true
 		keyRepo = &simpleModeWSRateLimitRepo{rejectAt: tc.simpleModeRejectAtRead}
 	}
-	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, keyRepo, nil, nil, cfg, nil)
+	billingSvc := service.NewBillingService(cfg, nil)
+	var pricingResolver *service.ModelPricingResolver
+	if tc.useModelPricingResolver {
+		pricingResolver = service.NewModelPricingResolver(nil, billingSvc)
+	}
+	billingCacheSvc := service.NewBillingCacheService(tc.inflightCache, nil, nil, keyRepo, nil, nil, cfg, nil)
 	t.Cleanup(billingCacheSvc.Stop)
 	gatewaySvc := service.NewOpenAIGatewayService(
 		accountRepo,
@@ -3181,14 +3314,14 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		cfg,
 		nil,
 		nil,
-		service.NewBillingService(cfg, nil),
+		billingSvc,
 		nil,
 		billingCacheSvc,
 		&compositeWSHTTPUpstream{},
 		&service.DeferredService{},
 		nil,
 		nil,
-		nil,
+		pricingResolver,
 		channelSvc,
 		nil,
 		nil,

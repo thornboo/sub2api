@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/stretchr/testify/require"
 )
 
@@ -187,6 +188,14 @@ func TestResolveAccountTestModelMatrix(t *testing.T) {
 			modelID: "gemini-public",
 			want:    "claude-sonnet-4-6",
 		},
+		{
+			name: "typesafe ignores model mapping and uses native default",
+			account: accountTestModelAccount(PlatformTypeSafe, AccountTypeAPIKey, map[string]any{
+				typesafe.JevLatestModel: "not-a-typesafe-model",
+			}, nil),
+			modelID: "",
+			want:    typesafe.JevLatestModel,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := ResolveAccountTestModel(tt.account, tt.modelID)
@@ -278,6 +287,7 @@ func TestAccountTestUsesModelMapping(t *testing.T) {
 		"openai_passthrough":                true,
 		openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions),
 	})))
+	require.False(t, AccountTestUsesModelMapping(accountTestModelAccount(PlatformTypeSafe, AccountTypeAPIKey, map[string]any{typesafe.JevLatestModel: "not-a-typesafe-model"}, nil)))
 }
 
 func accountTestModelAccount(platform, accountType string, mapping map[string]any, extra map[string]any) *Account {

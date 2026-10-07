@@ -276,13 +276,21 @@ func usageRecordContext(parent context.Context, base context.Context) context.Co
 	return base
 }
 
-func wrapUsageRecordTaskContext(parent context.Context, task service.UsageRecordTask) service.UsageRecordTask {
+// wrapUsageRecordTaskContext 包装计费任务：复制请求级 context 值，并接管请求的在途余额预留引用。
+// 返回的 abandon 在任务未被执行（被丢弃）时必须调用以归还预留引用；任务执行结束时（含 panic）
+// 自动归还，此时余额缓存已在计费路径中同步扣减。
+func wrapUsageRecordTaskContext(parent context.Context, task service.UsageRecordTask) (service.UsageRecordTask, func()) {
 	if task == nil {
-		return nil
+		return nil, func() {}
+	}
+	done := func() {}
+	if parent != nil {
+		done = service.InflightReservationFromContext(parent).Acquire()
 	}
 	return func(ctx context.Context) {
+		defer done()
 		task(usageRecordContext(parent, ctx))
-	}
+	}, done
 }
 
 func openAICompatibleRequestPlatform(ctx context.Context, apiKey *service.APIKey) string {
@@ -648,6 +656,25 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 
+	// 分组利润控制：请求级装配定价上下文——pricingAt 固定本请求的
+	// token 计价倍率，余额在途预留必须使用同一时间点，避免峰谷切换窗口
+	// 中预留与最终扣费口径不一致。
+	pricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
+	c.Request = c.Request.WithContext(pricingCtx)
+
+	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
+	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
+	if err != nil {
+		reqLog.Info("openai.inflight_reservation_rejected", zap.Error(err))
+		status, code, message, retryAfter := billingErrorDetails(err)
+		if retryAfter > 0 {
+			c.Header("Retry-After", strconv.Itoa(retryAfter))
+		}
+		h.handleStreamingAwareError(c, status, code, message, streamStarted)
+		return
+	}
+	defer inflightRelease()
+
 	// Generate session hash (header first; fallback to prompt_cache_key)
 	sessionHash := h.gatewayService.GenerateSessionHash(c, sessionHashBody)
 	if h.rejectIfCyberSessionBlocked(c, apiKey, sessionHashBody, reqModel, cyberBlockFormatResponses) {
@@ -676,13 +703,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 该判断已排除 Codex 被动 image_gen namespace，避免 CC-only 账号被误过滤（#4476）。
 	needsResponses := nativeV2 || legacyCompact
 	requiredCapability := openAIResponsesRequiredCapabilityForRequest(imageIntent, needsResponses, requestPlatform)
-
-	// 分组利润控制：请求级装配定价上下文——pricingAt 固定本请求的
-	// D 与计费高峰因子，选号、槽位终检与全部 failover 重入共用同一门与阈值。
-	// 生图意图只影响能力路由与图片计费，不关门：混合 /v1/responses 请求的
-	// token 计费部分仍受利润门保护，独立图片/视频端点才在门外。
-	pricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
-	c.Request = c.Request.WithContext(pricingCtx)
 
 	for {
 		// Streaming Forward intentionally detaches the upstream request so usage can
@@ -1359,6 +1379,28 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
+	// 分组利润控制：Messages 文本入口同样请求级装门并固定 pricingAt。
+	// 余额在途预留必须使用同一 pricingAt，避免预留按谷价、扣费按峰价。
+	msgPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
+	c.Request = c.Request.WithContext(msgPricingCtx)
+
+	estimateBody := body
+	if policyBody, changed, policyErr := service.ApplyOpenAIReasoningEffortPolicyFromContext(c.Request.Context(), body); policyErr == nil && changed {
+		estimateBody = policyBody
+	}
+
+	// 余额模式在途预留（与计费同口径估算；计费任务扣减余额缓存后才释放）。
+	inflightDone, inflightErr := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, estimateBody))
+	if inflightErr != nil {
+		status, code, message, retryAfter := billingErrorDetails(inflightErr)
+		if retryAfter > 0 {
+			c.Header("Retry-After", strconv.Itoa(retryAfter))
+		}
+		h.anthropicStreamingAwareError(c, status, code, message, streamStarted)
+		return
+	}
+	defer inflightDone()
+
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)
 	sessionHash, promptCacheKey = resolveOpenAIMessagesMetadataSession(c, sessionHash, promptCacheKey, reqModel, body)
@@ -1375,10 +1417,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
-
-	// 分组利润控制：Messages 文本入口同样请求级装门并固定 pricingAt。
-	msgPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
-	c.Request = c.Request.WithContext(msgPricingCtx)
 
 	for {
 		if failoverClientGone(c) {
@@ -2776,19 +2814,26 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 解析渠道级模型映射
 	channelMappingWS, _ := h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, wsRouteModel)
 	wsForwardModel := openAIChannelForwardModel(channelMappingWS, wsRouteModel)
+	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 
 	type wsTurnBudgetState struct {
-		ctx         context.Context
-		requestID   string
-		payloadHash string
+		ctx          context.Context
+		requestID    string
+		payloadHash  string
+		inflightDone func()
+	}
+	type wsTurnPendingRequest struct {
+		payload []byte
+		model   string
 	}
 	var wsTurnBudgetMu sync.Mutex
 	wsTurnBudgets := make(map[int]wsTurnBudgetState)
+	wsTurnPending := make(map[int]wsTurnPendingRequest)
 	baseClientRequestID, _ := ctx.Value(ctxkey.ClientRequestID).(string)
 	if strings.TrimSpace(baseClientRequestID) == "" {
 		baseClientRequestID = uuid.NewString()
 	}
-	reserveWSTurnBudget := func(turn int, payload []byte, model string) (context.Context, error) {
+	reserveWSTurnBudget := func(turn int, base context.Context, payload []byte, model string) (context.Context, error) {
 		wsTurnBudgetMu.Lock()
 		if existing, exists := wsTurnBudgets[turn]; exists {
 			wsTurnBudgetMu.Unlock()
@@ -2796,8 +2841,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		wsTurnBudgetMu.Unlock()
 
+		if base == nil {
+			base = ctx
+		}
 		turnRequestID := fmt.Sprintf("%s:ws:%d", strings.TrimSpace(baseClientRequestID), turn)
-		turnCtx := context.WithValue(ctx, ctxkey.ClientRequestID, turnRequestID)
+		turnCtx := context.WithValue(base, ctxkey.ClientRequestID, turnRequestID)
 		var reservation *service.EnterpriseMemberBudgetReservation
 		var err error
 		if h.memberBudgetService != nil {
@@ -2811,7 +2859,22 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		if reservation != nil {
 			turnCtx = context.WithValue(turnCtx, ctxkey.MemberBudgetReservation, reservation)
 		}
-		state := wsTurnBudgetState{ctx: turnCtx, requestID: turnRequestID, payloadHash: service.HashUsageRequestPayload(payload)}
+
+		estimateModel := strings.TrimSpace(gjson.GetBytes(payload, "model").String())
+		if estimateModel == "" {
+			estimateModel = model
+		}
+		inflightCtx, inflightDone, inflightErr := reserveInflightBalanceCtx(turnCtx, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(estimateModel, payload))
+		if inflightErr != nil {
+			if reservation != nil && h.memberBudgetService != nil && apiKey != nil {
+				releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = h.memberBudgetService.Release(releaseCtx, apiKey.ID, turnRequestID)
+				releaseCancel()
+			}
+			return nil, inflightErr
+		}
+		turnCtx = inflightCtx
+		state := wsTurnBudgetState{ctx: turnCtx, requestID: turnRequestID, payloadHash: service.HashUsageRequestPayload(payload), inflightDone: inflightDone}
 		wsTurnBudgetMu.Lock()
 		wsTurnBudgets[turn] = state
 		wsTurnBudgetMu.Unlock()
@@ -2825,6 +2888,25 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			delete(wsTurnBudgets, turn)
 		}
 		return state, exists
+	}
+	storeWSTurnPending := func(turn int, payload []byte, model string) {
+		wsTurnBudgetMu.Lock()
+		wsTurnPending[turn] = wsTurnPendingRequest{payload: append([]byte(nil), payload...), model: model}
+		wsTurnBudgetMu.Unlock()
+	}
+	takeWSTurnPending := func(turn int) (wsTurnPendingRequest, bool) {
+		wsTurnBudgetMu.Lock()
+		defer wsTurnBudgetMu.Unlock()
+		pending, exists := wsTurnPending[turn]
+		if exists {
+			delete(wsTurnPending, turn)
+		}
+		return pending, exists
+	}
+	finishWSTurnInflight := func(state wsTurnBudgetState) {
+		if state.inflightDone != nil {
+			state.inflightDone()
+		}
 	}
 	releaseWSTurnBudget := func(state wsTurnBudgetState) {
 		if h.memberBudgetService == nil || apiKey == nil || strings.TrimSpace(state.requestID) == "" {
@@ -2859,8 +2941,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			pending = append(pending, state)
 		}
 		wsTurnBudgets = make(map[int]wsTurnBudgetState)
+		wsTurnPending = make(map[int]wsTurnPendingRequest)
 		wsTurnBudgetMu.Unlock()
 		for _, state := range pending {
+			defer finishWSTurnInflight(state)
 			if ambiguous {
 				markWSTurnBudgetAmbiguous(state, ambiguousReason)
 				continue
@@ -2916,7 +3000,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return true
 	}
 
-	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requestPlatform := openAICompatibleRequestPlatform(ctx, apiKey)
 	schedulingModel := openAIWSSchedulingModel(ctx, reqModel)
 	requiredTransport := service.OpenAIUpstreamTransportResponsesWebsocketV2Ingress
@@ -3326,16 +3409,23 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if model != reqModel {
 					return newOpenAIWSUnsupportedModelSwitchError(model)
 				}
-				if _, err := reserveWSTurnBudget(turn, payload, model); err != nil {
-					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, enterpriseMemberBudgetWSCloseReason(err), err)
+				// 分组级模型白名单：后续 turn 校验客户端可见模型（省略 model 时
+				// 沿用会话锁定模型），不通过则关闭整条连接。payload 传入时
+				// 已可能按连接锁定路由改写成上游模型；该上游模型用于实际
+				// 转发和预算估算，但不能作为用户模型再次跑分组白名单，否则
+				// public/composite alias 会被自己的 provider 目标误拒。帧内其它
+				// model 候选仍逐一校验，防止嵌套/重复字段绕过。
+				candidates := []string{model}
+				for _, candidate := range requestmodel.FromBodyCandidates("", "application/json", payload) {
+					candidate = strings.TrimSpace(candidate)
+					if candidate == "" {
+						continue
+					}
+					if candidate == wsSessionUpstreamModel && model != wsSessionUpstreamModel {
+						continue
+					}
+					candidates = append(candidates, candidate)
 				}
-				// 分组级模型白名单：后续 turn 同样校验客户端模型（省略 model 时
-				// 沿用会话实际生效模型，含 session.update 轮换后的模型），不通过
-				// 则关闭整条连接，与推理强度 deny 一致。实际生效模型始终参与校验；
-				// 帧内重复 model 键/大小写变体/嵌套 session.model 额外逐一校验，
-				// 防止候选集非空时掩盖被轮换掉的禁用模型。连接内模型切换由
-				// 上面的路由锁定先拒绝，避免在已选账号/会话上重路由。
-				candidates := append([]string{model}, requestmodel.FromBodyCandidates("", "application/json", payload)...)
 				if blocked := blockedModelAllowlistCandidate(apiKey.Group, candidates); blocked != "" {
 					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 					middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
@@ -3345,6 +3435,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					writeSecurityAuditWSError(ctx, wsConn, decision)
 					return service.NewOpenAIWSClientCloseError(securityAuditWSCloseStatus(decision), securityAuditWSCloseReason(decision), nil)
 				}
+				storeWSTurnPending(turn, payload, model)
 				return nil
 			},
 			MapRequestModel: func(turn int, originalModel string) (string, error) {
@@ -3415,13 +3506,25 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
 				currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
-				return checkSimpleModeTurnBilling()
+				if err := checkSimpleModeTurnBilling(); err != nil {
+					return err
+				}
+				if pending, ok := takeWSTurnPending(turn); ok {
+					if _, err := reserveWSTurnBudget(turn, turnCtx, pending.payload, pending.model); err != nil {
+						return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, enterpriseMemberBudgetWSCloseReason(err), err)
+					}
+				}
+				return nil
 			},
 			AfterTurn: func(turn int, result *service.OpenAIForwardResult, turnErr error) {
 				turnStart := getTurnStart(turn)
 				turnBudget, hasTurnBudget := takeWSTurnBudget(turn)
 				turnBudgetFinalized := false
+				turnInflightFinalized := false
 				defer func() {
+					if hasTurnBudget && !turnInflightFinalized {
+						finishWSTurnInflight(turnBudget)
+					}
 					ambiguous, reason := service.ConsumeEnterpriseMemberBudgetOutcomeAmbiguous(c)
 					if hasTurnBudget && !turnBudgetFinalized && ambiguous {
 						markWSTurnBudgetAmbiguous(turnBudget, reason)
@@ -3550,6 +3653,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 						)
 					}
 				})
+				if hasTurnBudget {
+					finishWSTurnInflight(turnBudget)
+					turnInflightFinalized = true
+				}
 			},
 		}
 
@@ -3571,9 +3678,21 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 		// Reserve only after the enterprise group and concrete account route are
 		// stable, so the receipt GroupID cannot refer to a rejected candidate.
+		// Apply the same reasoning-effort cap before reservation that the WS
+		// forwarder will apply before dispatch, so inflight admission uses the
+		// effective forwarded payload rather than the raw client request.
+		if effectiveFirstMessage, changed, policyErr := service.ApplyOpenAIReasoningEffortPolicy(wsFirstMessage, maxReasoningEffort, reasoningEffortMappings, maxReasoningEffortOverLimit); policyErr != nil {
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, policyErr.Error())
+			return
+		} else if changed {
+			wsFirstMessage = effectiveFirstMessage
+		}
 		// The first frame may be large; reserve with the final attempt payload so
 		// the turn state stores only its hash for AfterTurn.
-		firstTurnCtx, err := reserveWSTurnBudget(1, wsFirstMessage, reqModel)
+		firstTurnPricingCtx, firstTurnAt := h.gatewayService.WithOpenAITurnPricingContext(ctx, apiKey.GroupID)
+		turnPricing.freeze(firstTurnAt)
+		firstTurnCtx, err := reserveWSTurnBudget(1, firstTurnPricingCtx, wsFirstMessage, reqModel)
 		if err != nil {
 			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, enterpriseMemberBudgetWSCloseReason(err))
 			return
@@ -3809,9 +3928,12 @@ func (h *OpenAIGatewayHandler) submitUsageRecordTask(parent context.Context, tas
 	if task == nil {
 		return
 	}
-	task = wrapUsageRecordTaskContext(parent, task)
+	task, abandon := wrapUsageRecordTaskContext(parent, task)
 	if h.usageRecordWorkerPool != nil {
 		if mode := h.usageRecordWorkerPool.Submit(task); mode != service.UsageRecordSubmitModeDroppedStopped {
+			if mode.Dropped() {
+				abandon()
+			}
 			return
 		}
 		// 池已停止（进程关停窗口）：计费任务不能静默丢失，降级为内联同步执行。
@@ -3854,7 +3976,7 @@ func executeUsageRecordTaskSynchronously(parent context.Context, component strin
 	if task == nil {
 		return
 	}
-	task = wrapUsageRecordTaskContext(parent, task)
+	task, _ = wrapUsageRecordTaskContext(parent, task)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	defer func() {
@@ -3882,7 +4004,7 @@ func (h *OpenAIGatewayHandler) submitMandatoryUsageRecordTask(parent context.Con
 	if task == nil {
 		return
 	}
-	task = wrapUsageRecordTaskContext(parent, task)
+	task, _ = wrapUsageRecordTaskContext(parent, task)
 	if h.usageRecordWorkerPool != nil {
 		if mode := h.usageRecordWorkerPool.Submit(task); !mode.Dropped() {
 			return

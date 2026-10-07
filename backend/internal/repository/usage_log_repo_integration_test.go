@@ -30,6 +30,7 @@ type UsageLogRepoSuite struct {
 
 func (s *UsageLogRepoSuite) SetupTest() {
 	s.ctx = context.Background()
+	cleanupCommittedUserFixtures(s.T(), s.ctx, true)
 	tx := testEntTx(s.T())
 	s.tx = tx
 	s.client = tx.Client()
