@@ -20,6 +20,9 @@ export interface UserAvailableGroup {
   /** 图片计费使用独立倍率时，不再叠加分组或用户专属倍率。 */
   image_rate_independent?: boolean
   image_rate_multiplier?: number
+  /** 视频计费使用独立倍率时，不再叠加分组或用户专属倍率。 */
+  video_rate_independent?: boolean
+  video_rate_multiplier?: number
   /** 分组图片档位价；存在任一档时按实际计费回落规则生成 1K / 2K / 4K 展示价。 */
   image_price_1k?: number | null
   image_price_2k?: number | null

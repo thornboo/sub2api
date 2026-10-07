@@ -582,8 +582,10 @@ export default {
                 group: '分组倍率',
                 user: '专属倍率',
                 image: '生图倍率',
+                video: '视频倍率',
                 defaultRate: '默认分组倍率：{rate}',
                 imageHint: '按图片计费使用此独立倍率，不叠加普通分组或用户专属倍率。',
+                videoHint: '按视频计费使用此独立倍率，不叠加普通分组或用户专属倍率。',
                 priceHint: '下方价格已按适用规则计算，无需再次乘以倍率。设有独立分时定价的模型，以卡片展示为准。'
             },
             apiEndpoints: '原生端点',

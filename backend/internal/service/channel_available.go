@@ -23,6 +23,8 @@ type AvailableGroupRef struct {
 	RateMultiplier              float64
 	ImageRateIndependent        bool
 	ImageRateMultiplier         float64
+	VideoRateIndependent        bool
+	VideoRateMultiplier         float64
 	ImagePrice1K                *float64
 	ImagePrice2K                *float64
 	ImagePrice4K                *float64
@@ -83,6 +85,8 @@ func (s *ChannelService) ListAvailable(ctx context.Context) ([]AvailableChannel,
 			RateMultiplier:              g.RateMultiplier,
 			ImageRateIndependent:        g.ImageRateIndependent,
 			ImageRateMultiplier:         g.ImageRateMultiplier,
+			VideoRateIndependent:        g.VideoRateIndependent,
+			VideoRateMultiplier:         g.VideoRateMultiplier,
 			ImagePrice1K:                g.ImagePrice1K,
 			ImagePrice2K:                g.ImagePrice2K,
 			ImagePrice4K:                g.ImagePrice4K,

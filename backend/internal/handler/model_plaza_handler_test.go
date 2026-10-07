@@ -43,7 +43,7 @@ func TestBuildAvailableChannelCatalog_PublicUsesSharedDeliveryProjection(t *test
 			Groups: []service.AvailableGroupRef{
 				{
 					ID: 1, Name: "public", Platform: service.PlatformOpenAI, SubscriptionType: service.SubscriptionTypeStandard,
-					ImageRateIndependent: true, ImageRateMultiplier: 0.5, ImagePrice1K: &imagePrice1K,
+					ImageRateIndependent: true, ImageRateMultiplier: 0.5, VideoRateIndependent: true, VideoRateMultiplier: 0.7, ImagePrice1K: &imagePrice1K,
 				},
 				{ID: 2, Name: "exclusive", Platform: service.PlatformOpenAI, SubscriptionType: service.SubscriptionTypeStandard, IsExclusive: true},
 				{ID: 3, Name: "subscription", Platform: service.PlatformOpenAI, SubscriptionType: service.SubscriptionTypeSubscription},
@@ -107,6 +107,8 @@ func TestBuildAvailableChannelCatalog_PublicUsesSharedDeliveryProjection(t *test
 	require.Equal(t, int64(1), section.Groups[0].ID)
 	require.True(t, section.Groups[0].ImageRateIndependent)
 	require.InDelta(t, 0.5, section.Groups[0].ImageRateMultiplier, 1e-12)
+	require.True(t, section.Groups[0].VideoRateIndependent)
+	require.InDelta(t, 0.7, section.Groups[0].VideoRateMultiplier, 1e-12)
 	require.NotNil(t, section.Groups[0].ImagePrice1K)
 	require.InDelta(t, 0.02, *section.Groups[0].ImagePrice1K, 1e-12)
 	require.Len(t, section.SupportedModels, 1)
@@ -129,6 +131,7 @@ func TestModelPlazaResponse_UsesCustomerSafeChannelDTO(t *testing.T) {
 				Groups: []userAvailableGroup{{
 					ID: 1, Name: "public", Platform: service.PlatformOpenAI,
 					SubscriptionType: service.SubscriptionTypeStandard, SortOrder: 3, RateMultiplier: 0.8,
+					VideoRateIndependent: true, VideoRateMultiplier: 0.7,
 				}},
 				SupportedModels: []userSupportedModel{{
 					Name: "deepseek-v4-flash", Platform: service.PlatformOpenAI,
@@ -164,6 +167,8 @@ func TestModelPlazaResponse_UsesCustomerSafeChannelDTO(t *testing.T) {
 	}
 	require.Contains(t, serialized, `"route_group_ids":[1]`)
 	require.Contains(t, serialized, `"sort_order":3`)
+	require.Contains(t, serialized, `"video_rate_independent":true`)
+	require.Contains(t, serialized, `"video_rate_multiplier":0.7`)
 	require.Contains(t, serialized, `"path":"/v1/chat/completions"`)
 }
 

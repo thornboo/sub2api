@@ -10,6 +10,7 @@ import type {
 import {
   BILLING_MODE_IMAGE,
   BILLING_MODE_PER_REQUEST,
+  BILLING_MODE_VIDEO,
   BILLING_MODE_TOKEN,
   type BillingMode,
 } from '@/constants/channel'
@@ -290,7 +291,10 @@ export function resolveAvailableGroupPriceMultiplier(
   billingMode?: BillingMode | null,
 ): number {
   if (billingMode === BILLING_MODE_IMAGE && group?.image_rate_independent) {
-    return group.image_rate_multiplier ?? 1
+    return Math.max(0, group.image_rate_multiplier ?? 1)
+  }
+  if (billingMode === BILLING_MODE_VIDEO && group?.video_rate_independent) {
+    return Math.max(0, group.video_rate_multiplier ?? 1)
   }
   return resolveAvailableGroupRateMultiplier(group, userGroupRates)
 }

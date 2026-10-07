@@ -156,6 +156,8 @@ func TestListAvailable_ProjectsGroupImagePricing(t *testing.T) {
 		ID: 10, Name: "image-group", Platform: PlatformOpenAI,
 		ImageRateIndependent: true,
 		ImageRateMultiplier:  0.5,
+		VideoRateIndependent: true,
+		VideoRateMultiplier:  0.7,
 		ImagePrice1K:         &price1K,
 		ImagePrice4K:         &price4K,
 	}}}
@@ -168,6 +170,8 @@ func TestListAvailable_ProjectsGroupImagePricing(t *testing.T) {
 	group := out[0].Groups[0]
 	require.True(t, group.ImageRateIndependent)
 	require.InDelta(t, 0.5, group.ImageRateMultiplier, 1e-12)
+	require.True(t, group.VideoRateIndependent)
+	require.InDelta(t, 0.7, group.VideoRateMultiplier, 1e-12)
 	require.NotNil(t, group.ImagePrice1K)
 	require.InDelta(t, 0.02, *group.ImagePrice1K, 1e-12)
 	require.Nil(t, group.ImagePrice2K)

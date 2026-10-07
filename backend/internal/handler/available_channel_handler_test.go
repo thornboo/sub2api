@@ -92,8 +92,11 @@ func TestUserAvailableChannel_FieldWhitelist(t *testing.T) {
 		Description: "d",
 		Platforms: []userChannelPlatformSection{
 			{
-				Platform:        "anthropic",
-				Groups:          []userAvailableGroup{{ID: 1, Name: "g1", Platform: "anthropic", SortOrder: 7}},
+				Platform: "anthropic",
+				Groups: []userAvailableGroup{{
+					ID: 1, Name: "g1", Platform: "anthropic", SortOrder: 7,
+					VideoRateIndependent: true, VideoRateMultiplier: 0.7,
+				}},
 				SupportedModels: []userSupportedModel{},
 			},
 		},
@@ -132,6 +135,7 @@ func TestUserAvailableChannel_FieldWhitelist(t *testing.T) {
 		"id", "name", "description", "platform", "subscription_type", "rate_multiplier",
 		"sort_order",
 		"image_rate_independent", "image_rate_multiplier", "image_price_1k", "image_price_2k", "image_price_4k",
+		"video_rate_independent", "video_rate_multiplier",
 		"peak_rate_enabled", "peak_start", "peak_end", "peak_rate_multiplier", "is_exclusive",
 	} {
 		_, exists := groupDecoded[key]
@@ -140,6 +144,8 @@ func TestUserAvailableChannel_FieldWhitelist(t *testing.T) {
 	_, exposesDispatchPolicy := groupDecoded["allow_messages_dispatch"]
 	require.False(t, exposesDispatchPolicy, "group DTO must not expose internal endpoint policy fields")
 	require.Equal(t, float64(7), groupDecoded["sort_order"])
+	require.Equal(t, true, groupDecoded["video_rate_independent"])
+	require.InDelta(t, 0.7, groupDecoded["video_rate_multiplier"].(float64), 1e-12)
 
 	// pricing interval 白名单：不应暴露 id / sort_order。
 	defaultMultiplier := 0.8

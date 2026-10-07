@@ -14,22 +14,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-type transportTempUnschedRepoStub struct {
-	AccountRepository
-	calls      int
-	lastID     int64
-	lastUntil  time.Time
-	lastReason string
-}
-
-func (r *transportTempUnschedRepoStub) SetTempUnschedulable(_ context.Context, id int64, until time.Time, reason string) error {
-	r.calls++
-	r.lastID = id
-	r.lastUntil = until
-	r.lastReason = reason
-	return nil
-}
-
 func newTransportErrorTestGin(t *testing.T) *gin.Context {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
@@ -163,8 +147,8 @@ func TestHandleUpstreamTransportError_PersistentEvictsAccount(t *testing.T) {
 }
 
 // TestHandleUpstreamTransportError_ClientCanceledNoFailover pins that a
-// canceled client neither fails over nor evicts: the upstream never had a
-// chance to exhibit a fault.
+// canceled client neither fails over nor evicts, while preserving budget
+// evidence because dispatch outcome is unknown once the transport is in flight.
 func TestHandleUpstreamTransportError_ClientCanceledNoFailover(t *testing.T) {
 	repo := &transportTempUnschedRepoStub{}
 	s := &GatewayService{accountRepo: repo}
@@ -181,8 +165,42 @@ func TestHandleUpstreamTransportError_ClientCanceledNoFailover(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled passthrough", err)
 	}
+	if !IsEnterpriseMemberBudgetOutcomeAmbiguous(c) {
+		t.Fatal("client cancel after transport dispatch must mark member budget ambiguous")
+	}
+	if got := EnterpriseMemberBudgetOutcomeAmbiguousReason(c); got != "client_disconnected_after_upstream_dispatch" {
+		t.Fatalf("ambiguous reason = %q", got)
+	}
 	if repo.calls != 0 {
 		t.Fatalf("SetTempUnschedulable called %d times on client cancel, want 0", repo.calls)
+	}
+}
+
+func TestHandleUpstreamTransportError_RequestDeadlineNoFailoverMarksAmbiguous(t *testing.T) {
+	repo := &transportTempUnschedRepoStub{}
+	s := &GatewayService{accountRepo: repo}
+	c := newTransportErrorTestGin(t)
+	account := &Account{ID: 150, Name: "acc", Platform: PlatformAnthropic}
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	err := s.handleUpstreamTransportError(ctx, c, account, context.DeadlineExceeded, OpsUpstreamErrorEvent{})
+
+	var failoverErr *UpstreamFailoverError
+	if errors.As(err, &failoverErr) {
+		t.Fatal("request deadline after dispatch must not fail over to another account")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want context.DeadlineExceeded passthrough", err)
+	}
+	if !IsEnterpriseMemberBudgetOutcomeAmbiguous(c) {
+		t.Fatal("request deadline after transport dispatch must mark member budget ambiguous")
+	}
+	if got := EnterpriseMemberBudgetOutcomeAmbiguousReason(c); got != "upstream_transport_outcome_unknown" {
+		t.Fatalf("ambiguous reason = %q", got)
+	}
+	if repo.calls != 0 {
+		t.Fatalf("SetTempUnschedulable called %d times on request deadline, want 0", repo.calls)
 	}
 }
 

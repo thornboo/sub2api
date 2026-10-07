@@ -582,8 +582,10 @@ export default {
                 group: 'Group rate',
                 user: 'Your rate',
                 image: 'Image rate',
+                video: 'Video rate',
                 defaultRate: 'Default group rate: {rate}',
                 imageHint: 'Image billing uses this independent rate without adding the group or user-specific rate.',
+                videoHint: 'Video billing uses this independent rate without adding the group or user-specific rate.',
                 priceHint: 'Prices below already include the applicable rates. Do not multiply them again. Models with time-based pricing follow the prices shown on their cards.'
             },
             apiEndpoints: 'Native endpoints',

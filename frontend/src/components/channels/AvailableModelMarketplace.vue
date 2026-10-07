@@ -63,6 +63,9 @@
                 <p v-if="rate.kind === 'image'" class="mt-1 text-stone-500 dark:text-stone-400">
                   {{ t('availableChannels.modelMarketplace.groupRate.imageHint') }}
                 </p>
+                <p v-if="rate.kind === 'video'" class="mt-1 text-stone-500 dark:text-stone-400">
+                  {{ t('availableChannels.modelMarketplace.groupRate.videoHint') }}
+                </p>
                 <p class="mt-2 text-stone-600 dark:text-stone-300">{{ t('availableChannels.modelMarketplace.groupRate.priceHint') }}</p>
               </PopoverContent>
             </Popover>
@@ -417,6 +420,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import {
   BILLING_MODE_IMAGE,
   BILLING_MODE_TOKEN,
+  BILLING_MODE_VIDEO,
   REASONING_EFFORT_LEVELS,
 } from '@/constants/channel'
 import type { GroupPlatform } from '@/types'
@@ -530,7 +534,7 @@ interface AvailableModelGroupSection {
 }
 
 interface GroupRateBadge {
-  kind: 'group' | 'user' | 'image'
+  kind: 'group' | 'user' | 'image' | 'video'
   value: number
 }
 
@@ -551,9 +555,14 @@ function groupRateBadges(section: AvailableModelGroupSection): GroupRateBadge[] 
   const { group } = section
   const prices = section.cards.flatMap(card => card.pricingOptions)
   const hasIndependentImages = group.image_rate_independent && prices.some(price => price?.billing_mode === BILLING_MODE_IMAGE)
+  const hasIndependentVideos = group.video_rate_independent && prices.some(price => price?.billing_mode === BILLING_MODE_VIDEO)
+  const hasOrdinaryPrices = prices.some(price => (
+    !(price?.billing_mode === BILLING_MODE_IMAGE && hasIndependentImages)
+    && !(price?.billing_mode === BILLING_MODE_VIDEO && hasIndependentVideos)
+  ))
   const rates: GroupRateBadge[] = []
-  // A mixed group can publish both ordinary and independently billed image models.
-  if (!hasIndependentImages || prices.some(price => price?.billing_mode !== BILLING_MODE_IMAGE)) {
+  // A mixed group can publish ordinary, independently billed image, and independently billed video models.
+  if (hasOrdinaryPrices) {
     const userRate = props.userGroupRates[group.id]
     rates.push({
       kind: userRate != null && userRate !== (group.rate_multiplier ?? 1) ? 'user' : 'group',
@@ -562,6 +571,9 @@ function groupRateBadges(section: AvailableModelGroupSection): GroupRateBadge[] 
   }
   if (hasIndependentImages) {
     rates.push({ kind: 'image', value: resolveAvailableGroupPriceMultiplier(group, props.userGroupRates, BILLING_MODE_IMAGE) })
+  }
+  if (hasIndependentVideos) {
+    rates.push({ kind: 'video', value: resolveAvailableGroupPriceMultiplier(group, props.userGroupRates, BILLING_MODE_VIDEO) })
   }
   return rates
 }

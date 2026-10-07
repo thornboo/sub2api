@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import AvailableModelMarketplace from '../AvailableModelMarketplace.vue'
 import { createModelRuntimeMetricsPreview } from '../modelRuntimeMetrics'
 import type { AvailableModelMarketplaceCard } from '@/utils/availableModelMarketplace'
-import { BILLING_MODE_IMAGE, BILLING_MODE_PER_REQUEST, BILLING_MODE_TOKEN } from '@/constants/channel'
+import { BILLING_MODE_IMAGE, BILLING_MODE_PER_REQUEST, BILLING_MODE_TOKEN, BILLING_MODE_VIDEO } from '@/constants/channel'
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
@@ -303,6 +303,71 @@ describe('AvailableModelMarketplace', () => {
     expect(wrapper.get('[data-rate-kind="user"]').text()).toContain('0.7x')
     expect(wrapper.get('[data-rate-kind="image"]').text()).toContain('0.6x')
     wrapper.unmount()
+  })
+
+  it('shows independent video rates in a mixed group and applies them to request prices', async () => {
+    const group = {
+      ...publicGroup,
+      rate_multiplier: 0.1,
+      video_rate_independent: true,
+      video_rate_multiplier: 0.5,
+    }
+    const videoPricing = {
+      ...pricing,
+      billing_mode: BILLING_MODE_VIDEO,
+      input_price: null,
+      output_price: null,
+      per_request_price: 2,
+      intervals: [],
+    }
+    const wrapper = mountMarketplace({
+      cards: [
+        { ...cards[0], group },
+        { ...cards[0], id: '1::video-model', name: 'video-model', group, pricingOptions: [videoPricing] },
+      ],
+      showGroupRates: true,
+      applyRateMultiplier: true,
+      userGroupRates: { 1: 0.01 },
+    })
+    try {
+      expect(wrapper.findAll('[data-testid="group-rate-badge"]')).toHaveLength(2)
+      expect(wrapper.get('[data-rate-kind="user"]').text()).toContain('0.01x')
+      expect(wrapper.get('[data-rate-kind="video"]').text()).toContain('0.5x')
+      const videoCard = wrapper.findAll('[data-testid="available-model-card"]').find(card => card.text().includes('video-model'))!
+      expect(videoCard.text()).toContain('$1 / 次')
+      expect(videoCard.text()).not.toContain('$0.02')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('clamps negative independent video rates to zero', () => {
+    const group = {
+      ...publicGroup,
+      rate_multiplier: 1,
+      video_rate_independent: true,
+      video_rate_multiplier: -3,
+    }
+    const videoPricing = {
+      ...pricing,
+      billing_mode: BILLING_MODE_VIDEO,
+      input_price: null,
+      output_price: null,
+      per_request_price: 2,
+      intervals: [],
+    }
+    const wrapper = mountMarketplace({
+      cards: [{ ...cards[0], id: '1::video-free', name: 'video-free', group, pricingOptions: [videoPricing] }],
+      showGroupRates: true,
+      applyRateMultiplier: true,
+      userGroupRates: { 1: 0.8 },
+    })
+    try {
+      expect(wrapper.get('[data-rate-kind="video"]').text()).toContain('0x')
+      expect(wrapper.get('[data-testid="available-model-card"]').text()).toContain('$0 / 次')
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('can display effective prices using the group or user multiplier', () => {

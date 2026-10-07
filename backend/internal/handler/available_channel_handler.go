@@ -69,6 +69,8 @@ type userAvailableGroup struct {
 	RateMultiplier       float64  `json:"rate_multiplier"`
 	ImageRateIndependent bool     `json:"image_rate_independent"`
 	ImageRateMultiplier  float64  `json:"image_rate_multiplier"`
+	VideoRateIndependent bool     `json:"video_rate_independent"`
+	VideoRateMultiplier  float64  `json:"video_rate_multiplier"`
 	ImagePrice1K         *float64 `json:"image_price_1k"`
 	ImagePrice2K         *float64 `json:"image_price_2k"`
 	ImagePrice4K         *float64 `json:"image_price_4k"`
@@ -577,6 +579,8 @@ func toUserAvailableGroup(g service.AvailableGroupRef) userAvailableGroup {
 		RateMultiplier:        g.RateMultiplier,
 		ImageRateIndependent:  g.ImageRateIndependent,
 		ImageRateMultiplier:   g.ImageRateMultiplier,
+		VideoRateIndependent:  g.VideoRateIndependent,
+		VideoRateMultiplier:   g.VideoRateMultiplier,
 		ImagePrice1K:          g.ImagePrice1K,
 		ImagePrice2K:          g.ImagePrice2K,
 		ImagePrice4K:          g.ImagePrice4K,

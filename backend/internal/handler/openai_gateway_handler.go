@@ -36,6 +36,7 @@ import (
 
 // OpenAIGatewayHandler handles OpenAI API gateway requests
 type OpenAIGatewayHandler struct {
+	compositeResolver          *service.CompositeRouteResolver
 	gatewayService             *service.OpenAIGatewayService
 	billingCacheService        *service.BillingCacheService
 	apiKeyService              *service.APIKeyService
@@ -2662,9 +2663,14 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		ctx = c.Request.Context()
 	}
+	// Keep the client model in the frame for admission, response identity and usage.
+	// Apply the resolved upstream model through MapRequestModel on every turn.
+	AttachCompositeRouteResolver(c, h.compositeResolver)
+	wsRouteModel := reqModel
 	for {
 		// 分组级模型白名单：首帧校验客户端模型，不通过则关闭连接并标记运维原因。
-		// 与 HTTP 准入一致，企业成员重试时必须对当前实际候选组重新校验。
+		// 必须在合成路由解析和上游模型映射之前执行。与 HTTP 准入一致，
+		// 企业成员重试时必须对当前实际候选组重新校验。
 		if blocked := blockedModelAllowlistCandidate(apiKey.Group, requestmodel.FromBodyCandidates("", "application/json", firstMessage)); blocked != "" {
 			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 			middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
@@ -2683,17 +2689,22 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", blocked))
 			return
 		}
+		wsRouteModel = reqModel
 		if apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite {
 			break
 		}
-		_, resolved, resolveErr := resolveCompositeTargetPlatform(c, apiKey, reqModel, service.CompositeRouteEndpointResponses)
+		decision, resolved, resolveErr := resolveCompositeTargetPlatform(c, apiKey, reqModel, service.CompositeRouteEndpointResponses)
 		if resolveErr != nil {
-			closeOpenAIClientWS(wsConn, coderws.StatusInternalError, "failed to resolve composite model route")
+			reqLog.Error("openai.websocket_composite_route_failed", zap.Error(resolveErr))
+			closeOpenAIClientWS(wsConn, coderws.StatusInternalError, "Failed to resolve composite model route")
 			return
 		}
 		ctx = c.Request.Context()
 		platform, platformOK := service.ResolvedTargetPlatformFromContext(ctx)
 		if resolved && platformOK && isResponsesWebSocketCompositePlatform(platform) {
+			if strings.TrimSpace(decision.UpstreamModel) != "" {
+				wsRouteModel = strings.TrimSpace(decision.UpstreamModel)
+			}
 			break
 		}
 		if apiKey.MemberID == nil || !middleware2.ActivateNextEnterpriseMemberGroupForModel(c, reqModel) {
@@ -2707,6 +2718,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		ctx = c.Request.Context()
 	}
+
 	previousResponseID := strings.TrimSpace(gjson.GetBytes(firstMessage, "previous_response_id").String())
 	previousResponseIDKind := service.ClassifyOpenAIPreviousResponseIDKind(previousResponseID)
 	if previousResponseID != "" && previousResponseIDKind == service.OpenAIPreviousResponseIDKindMessageID {
@@ -2738,7 +2750,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 	// The first response.create frame is available here, so explicit IDs are
 	// checked directly and body-derived sessions use the coarse scope gate.
-	if cyberBlockKey := findBlockedCyberSessionKey(c.Request.Context(), h.gatewayService, apiKey.ID, c, firstMessage); cyberBlockKey != "" {
+	if cyberBlockKey := h.findBlockedCyberSessionForAPIKey(c, apiKey, firstMessage); cyberBlockKey != "" {
 		writeCyberSessionBlockedWSError(c.Request.Context(), wsConn)
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "session blocked by cyber-security policy")
 		h.enqueueCyberSessionBlockedOpsEntry(c, apiKey, reqModel, cyberBlockKey)
@@ -2762,8 +2774,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	}
 
 	// 解析渠道级模型映射
-	channelMappingWS, _ := h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, reqModel)
-	wsForwardModel := openAIChannelForwardModel(channelMappingWS, reqModel)
+	channelMappingWS, _ := h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, wsRouteModel)
+	wsForwardModel := openAIChannelForwardModel(channelMappingWS, wsRouteModel)
 
 	type wsTurnBudgetState struct {
 		ctx         context.Context
@@ -3075,16 +3087,20 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				// validating the candidate so skipped Composite groups cannot
 				// leak the previous candidate's platform or route decision.
 				ctx = c.Request.Context()
+				wsRouteModel = reqModel
 				if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
-					_, resolved, resolveErr := resolveCompositeTargetPlatform(c, apiKey, reqModel, service.CompositeRouteEndpointResponses)
+					decision, resolved, resolveErr := resolveCompositeTargetPlatform(c, apiKey, reqModel, service.CompositeRouteEndpointResponses)
 					if resolveErr != nil {
-						closeOpenAIClientWS(wsConn, coderws.StatusInternalError, "failed to resolve composite model route")
+						closeOpenAIClientWS(wsConn, coderws.StatusInternalError, "Failed to resolve composite model route")
 						return
 					}
 					ctx = c.Request.Context()
 					platform, platformOK := service.ResolvedTargetPlatformFromContext(ctx)
 					if !resolved || !platformOK || (platform != service.PlatformOpenAI && platform != service.PlatformGrok) {
 						continue
+					}
+					if strings.TrimSpace(decision.UpstreamModel) != "" {
+						wsRouteModel = strings.TrimSpace(decision.UpstreamModel)
 					}
 				}
 				subscription, _ = middleware2.GetSubscriptionFromContext(c)
@@ -3095,7 +3111,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if requestPlatform == service.PlatformGrok {
 					requiredTransport = service.OpenAIUpstreamTransportHTTPSSE
 				}
-				channelMappingWS, _ = h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, reqModel)
+				channelMappingWS, _ = h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, wsRouteModel)
+				wsForwardModel = openAIChannelForwardModel(channelMappingWS, wsRouteModel)
 				sessionHash = h.gatewayService.GenerateSessionHashWithFallback(c, firstMessage, openAIWSIngressFallbackSessionSeed(subject.UserID, apiKey.ID, apiKey.GroupID))
 				failedAccountIDs = make(map[int64]struct{})
 				lastFailoverErr = nil
@@ -3234,6 +3251,16 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			wsSessionUpstreamModel = channelMappingWS.MappedModel
 		}
 		wsSessionUpstreamModel = service.ResolveOpenAIAccountUpstreamModelForRequest(account, wsSessionUpstreamModel, false)
+		sessionPublicModel := reqModel
+		sessionUpstreamModel := wsSessionUpstreamModel
+		if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
+			// Composite aliases are locked by the handler on the client-facing public
+			// model. Do not let the lower ingress layer accept the resolved upstream
+			// model as an equivalent client model; a client must reconnect to change
+			// routes. MapRequestModel still writes wsSessionUpstreamModel upstream.
+			sessionPublicModel = ""
+			sessionUpstreamModel = ""
+		}
 		var turnStartsMu sync.Mutex
 		turnStarts := make(map[int]time.Time, 4)
 		recordTurnStart := func(turn int, startedAt time.Time) {
@@ -3266,8 +3293,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		hooks := &service.OpenAIWSIngressHooks{
 			ClientLifecycleContext:      clientLifecycleCtx,
 			InitialRequestModel:         reqModel,
-			SessionPublicModel:          reqModel,
-			SessionUpstreamModel:        wsSessionUpstreamModel,
+			SessionPublicModel:          sessionPublicModel,
+			SessionUpstreamModel:        sessionUpstreamModel,
 			InitialTurnStartedAt:        firstTurnStartedAt,
 			MaxReasoningEffort:          maxReasoningEffort,
 			MaxReasoningEffortOverLimit: maxReasoningEffortOverLimit,
@@ -3280,7 +3307,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				// 连接级 cyber session gate 也在 BeforeRequest 先执行，使 native 与
 				// passthrough ingress 都能在 BeforeTurn 及上游写入前无副作用地拒绝。
 				// BeforeTurn 中保留同一检查作为防御式兜底。
-				if cyberBlockedThisConn {
+				if cyberBlockedThisConn && !h.cyberPolicyLogOnly(c, apiKey) {
 					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, cyberSessionBlockedClientMsg, nil)
 				}
 				if turn == 1 {
@@ -3321,16 +3348,31 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return nil
 			},
 			MapRequestModel: func(turn int, originalModel string) (string, error) {
+				model := strings.TrimSpace(originalModel)
+				if model == "" {
+					model = reqModel
+				}
+				if turn == 1 && model == wsSessionUpstreamModel {
+					// The handler may already have rewritten the accepted first frame to
+					// the locked upstream model before handing it to the ingress layer.
+					// Treat that as the original public route, but do not allow later
+					// client frames to present the upstream model as a model switch.
+					model = reqModel
+				}
+				setOpsRequestContext(c, model, true)
+				if model != reqModel {
+					return "", newOpenAIWSUnsupportedModelSwitchError(model)
+				}
 				// dev-zz keeps one selected provider/group/account route for the
-				// lifetime of a WebSocket connection. Record the mapping per turn
-				// for attribution, but keep forwarding to the route chosen at
+				// lifetime of a WebSocket connection. Record the locked mapping per
+				// turn for attribution, but keep forwarding to the route chosen at
 				// connection establishment.
 				turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: turn, mapping: channelMappingWS})
 				return wsSessionUpstreamModel, nil
 			},
 			BeforeTurn: func(turn int) error {
 				// turn==1 的会话屏蔽已由握手层检查覆盖；连接内 flag 只拦截后续 turn。
-				if cyberBlockedThisConn {
+				if cyberBlockedThisConn && !h.cyberPolicyLogOnly(c, apiKey) {
 					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, cyberSessionBlockedClientMsg, nil)
 				}
 				// 长连接跨峰谷/倍率刷新防护：每个 turn 按当前时刻重装门并复核
@@ -3419,7 +3461,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				cyberBlockedThisConn, cyberBlockPendingAfterFailover = advanceOpenAIWSCyberBlockState(
 					cyberBlockedThisConn,
 					cyberBlockPendingAfterFailover,
-					cyberMarked,
+					cyberMarked && !h.cyberPolicyLogOnly(c, apiKey),
 					turnErr,
 				)
 				if turnErr != nil {
@@ -3512,7 +3554,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 
 		wsFirstMessage := wsAttemptMessage
-		if wsSessionUpstreamModel != reqModel {
+		if wsSessionUpstreamModel != reqModel && (apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite) {
 			wsFirstMessage = h.gatewayService.ReplaceModelInBody(wsFirstMessage, wsSessionUpstreamModel)
 		}
 		// 切组/会话失配防护：previous_response_id 未在当前分组命中粘连账号（StickyPreviousHit=false），
@@ -4679,7 +4721,7 @@ func (h *OpenAIGatewayHandler) rejectIfCyberSessionBlocked(c *gin.Context, apiKe
 	if enabled, _ := h.gatewayService.CyberSessionBlockRuntime(c.Request.Context()); !enabled {
 		return false
 	}
-	key := findBlockedCyberSessionKey(c.Request.Context(), h.gatewayService, apiKey.ID, c, body)
+	key := h.findBlockedCyberSessionForAPIKey(c, apiKey, body)
 	if key == "" {
 		return false
 	}
@@ -4882,7 +4924,8 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(c *gin.Context, apiKey 
 		ClientIP:        clientIPStr,
 		CreatedAt:       time.Now(),
 	}
-	if gwSvc != nil && apiKey != nil {
+	cyberLogOnly := h.cyberPolicyLogOnly(c, apiKey)
+	if gwSvc != nil && apiKey != nil && !cyberLogOnly {
 		plan := buildCyberSessionBlockWritePlan(apiKey.ID, c, cyberBlockBody)
 		if len(plan.keys) > 0 {
 			blockCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
@@ -4895,6 +4938,7 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(c *gin.Context, apiKey 
 		defer cancel()
 		if cmSvc != nil {
 			cmSvc.RecordCyberPolicyEvent(ctx, service.CyberPolicyRecordInput{
+				LogOnly:         cyberLogOnly,
 				RequestID:       requestID,
 				UserID:          userID,
 				UserEmail:       userEmail,

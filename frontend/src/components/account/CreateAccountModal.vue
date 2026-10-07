@@ -1557,6 +1557,7 @@
             <div v-if="modelRestrictionMode === 'whitelist'">
               <ModelWhitelistSelector
                 v-model="allowedModels"
+                :model-mappings="modelMappings"
                 :platform="form.platform"
                 :can-probe-models="canProbeModels"
                 :probe-models-loading="probeModelsLoading"
@@ -2088,6 +2089,7 @@
           <div v-if="modelRestrictionMode === 'whitelist'">
             <ModelWhitelistSelector
               v-model="allowedModels"
+              :model-mappings="modelMappings"
               platform="anthropic"
               :can-probe-models="canProbeModels"
               :probe-models-loading="probeModelsLoading"
@@ -2477,6 +2479,7 @@
           <div v-if="modelRestrictionMode === 'whitelist'">
             <ModelWhitelistSelector
               v-model="allowedModels"
+              :model-mappings="modelMappings"
               :platform="form.platform"
               :can-probe-models="canProbeModels"
               :probe-models-loading="probeModelsLoading"
