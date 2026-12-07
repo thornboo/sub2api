@@ -33,6 +33,21 @@ func NewEnterpriseMemberUsageSettlementRepository(_ *dbent.Client, sqlDB *sql.DB
 	return &usageBillingRepository{db: sqlDB}
 }
 
+// HasCommittedAPIMartImageUsage checks the atomic billing and usage write
+// before an async task recovers a previously staged result.
+func (r *usageBillingRepository) HasCommittedAPIMartImageUsage(ctx context.Context, apiKeyID int64, billingRequestID, upstreamTaskID string) (bool, error) {
+	if r == nil || r.db == nil {
+		return false, errors.New("usage billing repository db is nil")
+	}
+	var committed bool
+	err := r.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM usage_logs
+		WHERE api_key_id = $1 AND request_id = $2 AND upstream_request_id = $3
+			AND actual_cost > 0 AND image_output_tokens > 0
+	)`, apiKeyID, billingRequestID, upstreamTaskID).Scan(&committed)
+	return committed, err
+}
+
 func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBillingCommand) (_ *service.UsageBillingApplyResult, err error) {
 	if cmd == nil {
 		return &service.UsageBillingApplyResult{}, nil
@@ -44,6 +59,10 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 	cmd.Normalize()
 	if cmd.RequestID == "" {
 		return nil, service.ErrUsageBillingRequestIDRequired
+	}
+	if cmd.RequireAtomicUsageLog && (cmd.UsageLog == nil || cmd.UsageLog.RequestID != cmd.RequestID ||
+		cmd.UsageLog.APIKeyID != cmd.APIKeyID || cmd.UsageLog.UserID != cmd.UserID) {
+		return nil, service.ErrUsageBillingRequestConflict
 	}
 	if cmd.MemberID != nil {
 		if err := validateEnterpriseMemberUsageBillingCommand(cmd); err != nil {
@@ -89,6 +108,17 @@ func (r *usageBillingRepository) applyOnce(ctx context.Context, cmd *service.Usa
 		return nil, err
 	}
 	if !applied {
+		if cmd.RequireAtomicUsageLog {
+			var persisted bool
+			err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM usage_logs WHERE request_id = $1 AND api_key_id = $2)`,
+				cmd.RequestID, cmd.APIKeyID).Scan(&persisted)
+			if err != nil {
+				return nil, err
+			}
+			if !persisted {
+				return nil, service.ErrUsageBillingRequestConflict
+			}
+		}
 		if err := r.deleteEnterpriseMemberSettlement(ctx, tx, cmd); err != nil {
 			return nil, err
 		}
@@ -96,16 +126,20 @@ func (r *usageBillingRepository) applyOnce(ctx context.Context, cmd *service.Usa
 			return nil, err
 		}
 		tx = nil
-		return &service.UsageBillingApplyResult{Applied: false}, nil
+		return &service.UsageBillingApplyResult{Applied: false, UsageLogPersisted: cmd.RequireAtomicUsageLog}, nil
 	}
 
 	result := &service.UsageBillingApplyResult{Applied: true}
 	if err := r.applyUsageBillingEffects(ctx, tx, cmd, result); err != nil {
 		return nil, err
 	}
-	if cmd.MemberID != nil && cmd.UsageLog != nil {
-		if _, err := createUsageLogSingle(ctx, tx, cmd.UsageLog); err != nil {
+	if cmd.RequireAtomicUsageLog || (cmd.MemberID != nil && cmd.UsageLog != nil) {
+		inserted, err := createUsageLogSingle(ctx, tx, cmd.UsageLog)
+		if err != nil {
 			return nil, err
+		}
+		if cmd.RequireAtomicUsageLog && !inserted {
+			return nil, service.ErrUsageBillingRequestConflict
 		}
 		result.UsageLogPersisted = true
 	}

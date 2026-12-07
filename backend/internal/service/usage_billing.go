@@ -45,6 +45,8 @@ type UsageBillingCommand struct {
 	// from the idempotency fingerprint; its immutable billing facts are already
 	// represented by the scalar fields above.
 	UsageLog *UsageLog
+	// RequireAtomicUsageLog opts into committing usage and debit together.
+	RequireAtomicUsageLog bool
 
 	BalanceCost         float64
 	SubscriptionCost    float64

@@ -216,8 +216,10 @@ func (s *OpenAIGatewayService) ParseOpenAIImagesRequest(c *gin.Context, body []b
 	}
 
 	applyOpenAIImagesDefaults(req)
-	if err := validateOpenAIImagesModel(req.Model); err != nil {
-		return nil, err
+	if !RequiresAPIMartImagesAccount(req.Model) {
+		if err := validateOpenAIImagesModel(req.Model); err != nil {
+			return nil, err
+		}
 	}
 	req.SizeTier = normalizeOpenAIImageSizeTier(req.Size)
 	req.RequiredCapability = classifyOpenAIImagesCapability(req)
@@ -455,6 +457,12 @@ func applyOpenAIImagesDefaults(req *OpenAIImagesRequest) {
 	req.Model = "gpt-image-2"
 }
 
+// RequiresAPIMartImagesAccount restricts the Images-only MAI model to its
+// supported upstream. Do not broaden the shared GPT/Responses predicate.
+func RequiresAPIMartImagesAccount(model string) bool {
+	return strings.EqualFold(strings.TrimSpace(model), "mai-image-2.7")
+}
+
 func isOpenAIImageGenerationModel(model string) bool {
 	return IsGPTImageGenerationModel(model) || isGrokImageGenerationModel(model)
 }
@@ -562,6 +570,9 @@ func (s *OpenAIGatewayService) ForwardImages(
 	}
 	switch account.Type {
 	case AccountTypeAPIKey:
+		if APIMartImagesModel(account, parsed.Model, channelMappedModel) != "" {
+			return nil, fmt.Errorf("APIMart images require task settlement")
+		}
 		return s.forwardOpenAIImagesAPIKey(ctx, c, account, body, parsed, channelMappedModel)
 	case AccountTypeOAuth, AccountTypeSetupToken:
 		return s.forwardOpenAIImagesOAuth(ctx, c, account, parsed, channelMappedModel)

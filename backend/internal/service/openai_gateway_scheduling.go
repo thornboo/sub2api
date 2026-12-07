@@ -1458,14 +1458,7 @@ func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, grou
 	// authorization decision, so it must remain group-scoped in every run mode
 	// and must not be widened by either simple mode or a global snapshot bucket.
 	if active, ok := ActiveGroupFromContext(ctx); ok && active.MemberID > 0 {
-		if groupID == nil || *groupID != active.GroupID {
-			return nil, fmt.Errorf("enterprise member active group mismatch: authorized=%d requested=%d", active.GroupID, derefGroupID(groupID))
-		}
-		accounts, err := s.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, active.GroupID, platform)
-		if err != nil {
-			return nil, fmt.Errorf("query enterprise member group accounts failed: %w", err)
-		}
-		return accounts, nil
+		return s.listSchedulableOpenAIAccountRecords(ctx, groupID, platform)
 	}
 	// DashScope rerank verifies the configured upstream origin, which is absent from compact account snapshots.
 	if s.schedulerSnapshot != nil && requiredCapability != OpenAIEndpointCapabilityDashScopeRerank {
@@ -1476,6 +1469,28 @@ func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, grou
 		accounts = s.filterOpenAIAccountsBySchedulingThreshold(ctx, accounts)
 		if platform == PlatformGrok {
 			accounts = s.filterGrokFreeQuotaAccountsForOpenAI(ctx, accounts)
+		}
+		return accounts, nil
+	}
+	accounts, err := s.listSchedulableOpenAIAccountRecords(ctx, groupID, platform)
+	if err != nil {
+		return nil, err
+	}
+	accounts = s.filterOpenAIAccountsBySchedulingThreshold(ctx, accounts)
+	if platform == PlatformGrok {
+		accounts = s.filterGrokFreeQuotaAccountsForOpenAI(ctx, accounts)
+	}
+	return accounts, nil
+}
+
+func (s *OpenAIGatewayService) listSchedulableOpenAIAccountRecords(ctx context.Context, groupID *int64, platform string) ([]Account, error) {
+	if active, ok := ActiveGroupFromContext(ctx); ok && active.MemberID > 0 {
+		if groupID == nil || *groupID != active.GroupID {
+			return nil, fmt.Errorf("enterprise member active group mismatch: authorized=%d requested=%d", active.GroupID, derefGroupID(groupID))
+		}
+		accounts, err := s.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, active.GroupID, platform)
+		if err != nil {
+			return nil, fmt.Errorf("query enterprise member group accounts failed: %w", err)
 		}
 		return accounts, nil
 	}
@@ -1490,10 +1505,6 @@ func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, grou
 	}
 	if err != nil {
 		return nil, fmt.Errorf("query accounts failed: %w", err)
-	}
-	accounts = s.filterOpenAIAccountsBySchedulingThreshold(ctx, accounts)
-	if platform == PlatformGrok {
-		accounts = s.filterGrokFreeQuotaAccountsForOpenAI(ctx, accounts)
 	}
 	return accounts, nil
 }

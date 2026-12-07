@@ -80,6 +80,14 @@ type ImageTaskBudget struct {
 	Message     string  `json:"message"`
 }
 
+// ImageTaskStagedAPIMartResult keeps the delivery payload private until its
+// corresponding usage and charge have committed in PostgreSQL.
+type ImageTaskStagedAPIMartResult struct {
+	BillingRequestID string          `json:"billing_request_id"`
+	UpstreamTaskID   string          `json:"upstream_task_id"`
+	Result           json.RawMessage `json:"result"`
+}
+
 // ImageTaskRecord is the private Redis representation of an asynchronous image
 // request. Ownership fields are intentionally omitted from the public view.
 type ImageTaskRecord struct {
@@ -97,6 +105,8 @@ type ImageTaskRecord struct {
 	CreatedAt           int64                  `json:"created_at"`
 	CompletedAt         *int64                 `json:"completed_at,omitempty"`
 	ExpiresAt           int64                  `json:"expires_at"`
+
+	StagedAPIMartResult *ImageTaskStagedAPIMartResult `json:"staged_apimart_result,omitempty"`
 }
 
 // ImageTask is the API-safe task representation returned to callers.
@@ -151,6 +161,9 @@ type ImageTaskBudgetTaskLookup interface {
 // "is object storage configured right now" is re-read (and cached) per call.
 type ImageStorageResolver func() (uploader *ImageResultUploader, enabled bool)
 
+// ImageTaskAPIMartChargeLookup verifies a charge that committed with its usage row.
+type ImageTaskAPIMartChargeLookup func(ctx context.Context, apiKeyID int64, billingRequestID, upstreamTaskID string) (bool, error)
+
 type ImageTaskService struct {
 	store            ImageTaskStore
 	uploader         *ImageResultUploader
@@ -163,6 +176,8 @@ type ImageTaskService struct {
 	recoveryMu       sync.Mutex
 	recoveryCancel   context.CancelFunc
 	recoveryDone     chan struct{}
+
+	apimartChargeLookup ImageTaskAPIMartChargeLookup
 }
 
 func NewImageTaskService(store ImageTaskStore) *ImageTaskService {
@@ -331,6 +346,18 @@ func (s *ImageTaskService) Get(ctx context.Context, owner ImageTaskOwner, id str
 		// Do not reveal whether a random task ID exists for another caller.
 		return nil, ErrImageTaskNotFound
 	}
+	if task.Status == ImageTaskStatusProcessing && task.StagedAPIMartResult != nil {
+		committed, err := s.stagedAPIMartChargeCommitted(ctx, task)
+		if err == nil && committed {
+			budgetStatus := stagedAPIMartBudgetStatus(task)
+			err = s.finish(ctx, task.ID, ImageTaskStatusCompleted, http.StatusOK, nil, nil, budgetStatus, task.Phase == ImageTaskPhaseRecovering)
+			if err == nil || errors.Is(err, ErrImageTaskStateConflict) {
+				if current, getErr := s.store.Get(ctx, task.ID); getErr == nil {
+					task = current
+				}
+			}
+		}
+	}
 	return imageTaskToPublic(task), nil
 }
 
@@ -396,6 +423,76 @@ func (s *ImageTaskService) getBudgetBackedTaskTombstone(ctx context.Context, own
 
 func unixTimestampPointer(value int64) *int64 { return &value }
 
+// StageAPIMartResult verifies that the result can be delivered and persists it
+// before allowing billing. Polling sees processing until settlement succeeds.
+func (s *ImageTaskService) StageAPIMartResult(ctx context.Context, id, billingRequestID, upstreamTaskID string, body json.RawMessage, groupID *int64) error {
+	if billingRequestID == "" || upstreamTaskID == "" || !json.Valid(body) {
+		return ErrImageTaskStateConflict
+	}
+	uploader, enabled := s.current()
+	if !enabled {
+		return ErrImageTaskUnavailable
+	}
+	if uploader != nil {
+		rewritten, err := uploader.Rewrite(ctx, id, body)
+		if err != nil {
+			return err
+		}
+		body = rewritten
+	}
+	if firstImageTaskURL(body) == "" {
+		return errors.New("staged APIMart image has no result URL")
+	}
+	now := time.Now().UTC()
+	return s.update(ctx, id, func(task *ImageTaskRecord) error {
+		if task.Status != ImageTaskStatusProcessing || task.Phase != ImageTaskPhaseExecuting || task.StagedAPIMartResult != nil {
+			return ErrImageTaskStateConflict
+		}
+		task.StagedAPIMartResult = &ImageTaskStagedAPIMartResult{
+			BillingRequestID: billingRequestID,
+			UpstreamTaskID:   upstreamTaskID,
+			Result:           body,
+		}
+		task.Phase = ImageTaskPhaseFinalizing
+		task.RecoverAfter = now.Add(s.FinalizationTimeout() + defaultImageTaskRecoveryGrace).Unix()
+		if task.Budget != nil && groupID != nil && *groupID > 0 {
+			actualGroupID := *groupID
+			task.Budget.GroupID = &actualGroupID
+			task.Budget.UpdatedAt = now.Unix()
+		}
+		return nil
+	})
+}
+
+// CompleteStagedAPIMartResult publishes the already-stored image after billing.
+func (s *ImageTaskService) CompleteStagedAPIMartResult(ctx context.Context, id, budgetStatus string) error {
+	return s.finish(ctx, id, ImageTaskStatusCompleted, http.StatusOK, nil, nil, budgetStatus, false)
+}
+
+func (s *ImageTaskService) ConfigureAPIMartChargeLookup(lookup ImageTaskAPIMartChargeLookup) {
+	s.recoveryMu.Lock()
+	defer s.recoveryMu.Unlock()
+	s.apimartChargeLookup = lookup
+}
+
+func (s *ImageTaskService) stagedAPIMartChargeCommitted(ctx context.Context, task *ImageTaskRecord) (bool, error) {
+	s.recoveryMu.Lock()
+	lookup := s.apimartChargeLookup
+	s.recoveryMu.Unlock()
+	if lookup == nil {
+		return false, ErrImageTaskUnavailable
+	}
+	staged := task.StagedAPIMartResult
+	return lookup(ctx, task.APIKeyID, staged.BillingRequestID, staged.UpstreamTaskID)
+}
+
+func stagedAPIMartBudgetStatus(task *ImageTaskRecord) string {
+	if task.Budget != nil {
+		return ImageTaskBudgetStatusSettled
+	}
+	return ""
+}
+
 func (s *ImageTaskService) Complete(ctx context.Context, id string, statusCode int, result json.RawMessage) error {
 	return s.CompleteWithBudgetStatus(ctx, id, statusCode, result, "")
 }
@@ -440,12 +537,20 @@ func (s *ImageTaskService) finish(ctx context.Context, id, status string, status
 		if recovering != (task.Phase == ImageTaskPhaseRecovering) {
 			return ErrImageTaskStateConflict
 		}
+		finalResult := result
+		if status == ImageTaskStatusCompleted && result == nil {
+			if task.StagedAPIMartResult == nil || task.Phase != ImageTaskPhaseFinalizing && task.Phase != ImageTaskPhaseRecovering {
+				return ErrImageTaskStateConflict
+			}
+			finalResult = task.StagedAPIMartResult.Result
+		}
+		task.StagedAPIMartResult = nil
 		task.Status = status
 		task.Phase = ImageTaskPhaseTerminal
 		task.RecoveryOriginPhase = ""
 		task.RecoverAfter = 0
 		task.HTTPStatus = statusCode
-		task.Result = result
+		task.Result = finalResult
 		task.Error = taskErr
 		task.CompletedAt = &completedAt
 		task.ExpiresAt = now.Add(s.ttl).Unix()
@@ -655,12 +760,12 @@ func (s *ImageTaskService) recoverTask(ctx context.Context, snapshot *ImageTaskR
 	}
 	now := time.Now().UTC()
 	previousPhase := ""
-	claimed := false
+	var claimed *ImageTaskRecord
 	err := s.update(ctx, snapshot.ID, func(task *ImageTaskRecord) error {
 		// Redis WATCH may retry this closure after another writer wins. Proof
 		// from a failed attempt must never authorize the next snapshot.
 		previousPhase = ""
-		claimed = false
+		claimed = nil
 		if task.Status != ImageTaskStatusProcessing || task.RecoverAfter <= 0 || task.RecoverAfter > now.Unix() {
 			return nil
 		}
@@ -672,17 +777,34 @@ func (s *ImageTaskService) recoverTask(ctx context.Context, snapshot *ImageTaskR
 		}
 		task.Phase = ImageTaskPhaseRecovering
 		task.RecoverAfter = now.Add(defaultImageTaskRecoveryRetry).Unix()
-		claimed = true
+		claimed = task
 		return nil
 	})
-	if err != nil || !claimed {
+	if err != nil || claimed == nil {
 		return false, err
 	}
 
-	budgetStatus, err := s.recoverBudget(ctx, snapshot.ID, snapshot.Budget, previousPhase)
+	budgetStatus, err := s.recoverBudget(ctx, claimed.ID, claimed.Budget, previousPhase)
 	if err != nil {
 		return false, err
 	}
+	if claimed.StagedAPIMartResult != nil {
+		// Read the exact charge after the receipt: a replay can settle both
+		// while recovery is running. The receipt alone cannot identify the image.
+		committed, err := s.stagedAPIMartChargeCommitted(ctx, claimed)
+		if err != nil {
+			return false, err
+		}
+		if committed {
+			err = s.finish(ctx, claimed.ID, ImageTaskStatusCompleted, http.StatusOK, nil, nil, stagedAPIMartBudgetStatus(claimed), true)
+			return err == nil, err
+		}
+		// A pending enterprise settlement can outlive the original task TTL.
+		if budgetStatus == ImageTaskBudgetStatusNeedsReview {
+			return false, nil
+		}
+	}
+
 	message := "image generation task could not be resumed after service recovery"
 	switch budgetStatus {
 	case ImageTaskBudgetStatusReleased:

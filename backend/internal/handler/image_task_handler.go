@@ -18,6 +18,7 @@ import (
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -32,6 +33,9 @@ func NewAsyncImageHandler(tasks *service.ImageTaskService, openAI *OpenAIGateway
 	h := &AsyncImageHandler{tasks: tasks, openAI: openAI}
 	if openAI != nil {
 		h.memberBudgetService = openAI.memberBudgetService
+		if tasks != nil && openAI.gatewayService != nil {
+			tasks.ConfigureAPIMartChargeLookup(openAI.gatewayService.APIMartImageUsageCommitted)
+		}
 	}
 	h.execute = h.executeWithGateway
 	return h
@@ -252,13 +256,61 @@ func (h *AsyncImageHandler) executeWithGateway(platform string, c *gin.Context) 
 	h.openAI.Images(c)
 }
 
+const asyncImageDeliveryContextKey = "async_image_delivery"
+
+type asyncImageDelivery struct {
+	tasks   *service.ImageTaskService
+	taskID  string
+	staged  bool
+	settled bool
+}
+
+func prepareAPIMartAsyncImageResult(c *gin.Context, body []byte, billingRequestID, upstreamTaskID string) error {
+	delivery := asyncImageDeliveryFromContext(c)
+	if delivery == nil {
+		return nil
+	}
+	// The worker already runs independently of the submitting HTTP request,
+	// but result staging must respect the worker's own execution deadline.
+	ctx, cancel := context.WithTimeout(c.Request.Context(), delivery.tasks.FinalizationTimeout())
+	defer cancel()
+	if err := delivery.tasks.StageAPIMartResult(ctx, delivery.taskID, billingRequestID, upstreamTaskID, body, asyncImageGroupID(c)); err != nil {
+		return err
+	}
+	delivery.staged = true
+	return nil
+}
+
+func markAPIMartAsyncImageSettled(c *gin.Context) {
+	if delivery := asyncImageDeliveryFromContext(c); delivery != nil {
+		delivery.settled = true
+	}
+}
+
+func asyncImageDeliveryFromContext(c *gin.Context) *asyncImageDelivery {
+	value, _ := c.Get(asyncImageDeliveryContextKey)
+	delivery, _ := value.(*asyncImageDelivery)
+	return delivery
+}
+
+func asyncImageGroupID(c *gin.Context) *int64 {
+	if activeGroup, ok := service.ActiveGroupFromContext(c.Request.Context()); ok && activeGroup.GroupID > 0 {
+		return &activeGroup.GroupID
+	}
+	return nil
+}
+
 func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, recorder *httptest.ResponseRecorder, cancel context.CancelFunc) {
 	defer cancel()
+	delivery := &asyncImageDelivery{tasks: h.tasks, taskID: taskID}
+	taskCtx.Set(asyncImageDeliveryContextKey, delivery)
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			logger.L().Error("image_task.execution_panicked", zap.String("task_id", taskID), zap.Any("panic", recovered))
 			budgetStatus := h.markMemberBudgetOutcomeAmbiguous(taskCtx, taskID, "async_image_execution_panicked")
-			h.failTask(taskID, http.StatusInternalServerError, imageTaskErrorPayload("api_error", "image generation task panicked"), budgetStatus)
+			if !delivery.staged {
+				h.failTask(taskID, http.StatusInternalServerError, imageTaskErrorPayload("api_error", "image generation task panicked"), budgetStatus)
+			}
 		}
 	}()
 	if err := h.markMemberBudgetTaskExecuting(taskCtx, taskID); err != nil {
@@ -275,23 +327,29 @@ func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, r
 	}
 
 	h.execute(platform, taskCtx)
+	if delivery.staged {
+		if delivery.settled {
+			h.completeStagedAPIMartResult(taskCtx, taskID)
+		}
+		// An ambiguous SQL failure may still have committed. Leave the image
+		// hidden and let polling or recovery confirm durable billing.
+		return
+	}
 	body := bytes.TrimSpace(recorder.Body.Bytes())
 	if err := taskCtx.Request.Context().Err(); err != nil && len(body) == 0 {
 		budgetStatus := h.markMemberBudgetOutcomeAmbiguous(taskCtx, taskID, "async_image_execution_timeout")
 		h.failTask(taskID, http.StatusGatewayTimeout, imageTaskErrorPayload("timeout_error", "image generation task timed out"), budgetStatus)
 		return
 	}
-	var actualGroupID *int64
-	if activeGroup, ok := service.ActiveGroupFromContext(taskCtx.Request.Context()); ok && activeGroup.GroupID > 0 {
-		groupID := activeGroup.GroupID
-		actualGroupID = &groupID
-	}
-	if err := h.tasks.MarkFinalizingWithGroup(context.Background(), taskID, actualGroupID); err != nil {
+	if err := h.tasks.MarkFinalizingWithGroup(context.Background(), taskID, asyncImageGroupID(taskCtx)); err != nil {
 		logger.L().Error("image_task.mark_finalizing_failed", zap.String("task_id", taskID), zap.Error(err))
 	}
 	statusCode := recorder.Code
 	if statusCode == 0 {
 		statusCode = http.StatusOK
+	}
+	if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices && imageTaskErrorWithoutResult(body) {
+		statusCode = http.StatusBadGateway
 	}
 	if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
 		if len(body) == 0 || !json.Valid(body) {
@@ -317,6 +375,35 @@ func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, r
 		budgetStatus = h.releaseMemberBudget(taskCtx, taskID)
 	}
 	h.failTask(taskID, statusCode, extractImageTaskError(body), budgetStatus)
+}
+
+func (h *AsyncImageHandler) completeStagedAPIMartResult(c *gin.Context, taskID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), h.tasks.FinalizationTimeout())
+	defer cancel()
+	budgetStatus := h.settledMemberBudgetStatus(c)
+	var err error
+	for attempt := range 3 {
+		if attempt > 0 {
+			timer := time.NewTimer(time.Duration(attempt) * 50 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		err = h.tasks.CompleteStagedAPIMartResult(ctx, taskID, budgetStatus)
+		if err == nil || errors.Is(err, service.ErrImageTaskStateConflict) {
+			return
+		}
+	}
+	logger.L().Error("image_task.apimart_complete_store_failed", zap.String("task_id", taskID), zap.Error(err))
+}
+
+func imageTaskErrorWithoutResult(body []byte) bool {
+	// Read the error first so a normal base64 response is never copied here.
+	return gjson.GetBytes(body, "error").Type != gjson.Null &&
+		gjson.ValidBytes(body) && !gjson.GetBytes(body, "data.0").Exists()
 }
 
 func (h *AsyncImageHandler) memberBudgetReceipt(c *gin.Context) (*service.EnterpriseMemberBudgetReservation, bool) {

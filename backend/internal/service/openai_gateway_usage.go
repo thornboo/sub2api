@@ -5,8 +5,10 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -165,8 +167,104 @@ func groupBillsOpenAIFastAtStandard(apiKey *APIKey, account *Account, serviceTie
 	}
 }
 
-// RecordUsage records usage and deducts balance
+// RecordUsage records usage and deducts balance.
 func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRecordUsageInput) error {
+	return s.recordUsage(ctx, input, nil)
+}
+
+// RecordAPIMartImageUsage settles a verified completion before the handler
+// exposes the image. Only the adapter can supply the task and captured price.
+func (s *OpenAIGatewayService) RecordAPIMartImageUsage(ctx context.Context, input *OpenAIRecordUsageInput, completion *APIMartImageCompletion) error {
+	if input == nil || input.APIKey == nil || input.APIKey.Group == nil || input.User == nil || input.Account == nil ||
+		completion == nil || completion.Result == nil || completion.Result != input.Result ||
+		completion.taskID == "" || completion.pricing == nil {
+		return errors.New("APIMart image settlement lacks a verified completion")
+	}
+	return s.recordUsage(ctx, input, completion)
+}
+
+// BillingRequestID links a staged async result to the same identity used for
+// settlement. Enterprise requests must retain the admission receipt identity.
+func (completion *APIMartImageCompletion) BillingRequestID(ctx context.Context, accountID int64, enterpriseMember bool) string {
+	if enterpriseMember {
+		return resolveUsageBillingRequestID(ctx, completion.taskID)
+	}
+	taskKey := sha256.Sum256([]byte(fmt.Sprintf("%d:%s", accountID, completion.taskID)))
+	return fmt.Sprintf("apimart:%x", taskKey[:28])
+}
+
+func apimartUsageTaskID(taskID string) string {
+	if len(taskID) <= maxUsageUpstreamRequestIDLen {
+		return taskID
+	}
+	return fmt.Sprintf("apimart-task:%x", sha256.Sum256([]byte(taskID)))
+}
+
+// APIMartImageUsageCommitted verifies that this exact supplier task was charged.
+func (s *OpenAIGatewayService) APIMartImageUsageCommitted(ctx context.Context, apiKeyID int64, billingRequestID, upstreamTaskID string) (bool, error) {
+	repo, ok := s.usageBillingRepo.(interface {
+		HasCommittedAPIMartImageUsage(context.Context, int64, string, string) (bool, error)
+	})
+	if !ok || apiKeyID <= 0 || billingRequestID == "" || !apimartImageTaskID.MatchString(upstreamTaskID) {
+		return false, errors.New("APIMart image settlement lookup is unavailable")
+	}
+	return repo.HasCommittedAPIMartImageUsage(ctx, apiKeyID, billingRequestID, apimartUsageTaskID(upstreamTaskID))
+}
+
+func (s *OpenAIGatewayService) preflightAPIMartImagePricing(ctx context.Context, apiKey *APIKey, upstreamModel string) (*ResolvedPricing, error) {
+	if apiKey == nil || apiKey.Group == nil || apiKey.GroupID == nil || apiKey.User == nil ||
+		apiKey.MemberID != nil && apiKey.Member == nil ||
+		s.resolver == nil || s.billingService == nil || s.usageBillingRepo == nil ||
+		s.cfg != nil && s.cfg.RunMode == config.RunModeSimple || !validAPIMartRate(apiKey.Group.RateMultiplier) {
+		return nil, errors.New("APIMart image billing is unavailable")
+	}
+	pricing := s.resolveOpenAIChannelPricing(ctx, upstreamModel, apiKey)
+	if pricing == nil || pricing.Source != PricingSourceChannel || pricing.Mode != BillingModeToken ||
+		pricing.BasePricing == nil || pricing.channelPricing == nil ||
+		len(pricing.Intervals) != 0 || pricing.TimePricing != nil && pricing.TimePricing.IsActive() ||
+		!validAPIMartPrice(pricing.channelPricing.InputPrice) || !validAPIMartPrice(pricing.channelPricing.ImageOutputPrice) {
+		return nil, errors.New("APIMart requires flat channel Token prices")
+	}
+	// This quote uses flat model prices and the configured group rate.
+	quote := *pricing
+	quote.longContextPricingEnabled = false
+	return &quote, nil
+}
+
+func validAPIMartRate(rate float64) bool {
+	return rate > 0 && !math.IsInf(rate, 0)
+}
+
+func validAPIMartPrice(price *float64) bool {
+	return price != nil && validAPIMartRate(*price)
+}
+
+func (s *OpenAIGatewayService) calculateAPIMartImageCost(
+	ctx context.Context, apiKey *APIKey, model string, pricing *ResolvedPricing, tokens UsageTokens, at time.Time,
+) (*CostBreakdown, error) {
+	group := apiKey.Group
+	card := pricing.channelPricing
+	if tokens.InputTokens < tokens.ImageInputTokens || tokens.ImageOutputTokens <= 0 ||
+		tokens.OutputTokens != tokens.ImageOutputTokens || tokens.CacheCreationTokens != 0 ||
+		tokens.ImageInputTokens > 0 && !validAPIMartPrice(card.ImageInputPrice) ||
+		tokens.CacheReadTokens > 0 && !validAPIMartPrice(card.CacheReadPrice) {
+		return nil, errors.New("APIMart image usage cannot be billed with this Token price")
+	}
+	cost, err := s.billingService.CalculateCostUnified(CostInput{
+		Ctx: ctx, Model: model, GroupID: &group.ID, Group: group, Tokens: tokens,
+		RateMultiplier: group.RateMultiplier, PricingAt: at, Resolver: s.resolver, Resolved: pricing,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if cost == nil || cost.BillingMode != string(BillingModeToken) || !validAPIMartRate(cost.ActualCost) ||
+		QuantizeUsageBillingAmount(cost.ActualCost) <= 0 {
+		return nil, errors.New("APIMart image did not produce a valid Token charge")
+	}
+	return cost, nil
+}
+
+func (s *OpenAIGatewayService) recordUsage(ctx context.Context, input *OpenAIRecordUsageInput, apimart *APIMartImageCompletion) error {
 	if input == nil {
 		return errors.New("openai usage input is nil")
 	}
@@ -194,6 +292,10 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	logServiceTierBillingDowngrade("service.openai_gateway", account, result.RequestID, ApplyOpenAIServiceTierBillingResolution(billingAccount, result))
 
 	actualInputTokens := openAIActualInputTokensForUsage(account, result.Usage)
+	if apimart != nil {
+		// The adapter validates the inclusive input convention.
+		actualInputTokens = openAIActualInputTokensForUsage(nil, result.Usage)
+	}
 
 	// Calculate cost
 	tokens := UsageTokens{
@@ -233,6 +335,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
 		billingModel = input.OriginalModel
 	}
+	if apimart != nil {
+		billingModel = result.UpstreamModel
+	}
 	billingModels := usageBillingModelCandidates(
 		billingModel,
 		result.BillingModel,
@@ -247,22 +352,26 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		serviceTier = strings.TrimSpace(*result.ServiceTier)
 	}
 	longContextBillingGate := openAILongContextBillingGate(billingAccount)
-	cost, err = s.calculateOpenAIRecordUsageCost(
-		ctx,
-		result,
-		apiKey,
-		billingModels,
-		multiplier,
-		imageMultiplier,
-		videoMultiplier,
-		baseMultiplier,
-		tokens,
-		serviceTier,
-		longContextBillingGate,
-		pricingAt,
-	)
+	if apimart != nil {
+		cost, err = s.calculateAPIMartImageCost(ctx, apiKey, billingModel, apimart.pricing, tokens, pricingAt)
+	} else {
+		cost, err = s.calculateOpenAIRecordUsageCost(
+			ctx,
+			result,
+			apiKey,
+			billingModels,
+			multiplier,
+			imageMultiplier,
+			videoMultiplier,
+			baseMultiplier,
+			tokens,
+			serviceTier,
+			longContextBillingGate,
+			pricingAt,
+		)
+	}
 	if err != nil {
-		if !isUsagePricingUnavailableError(err) {
+		if apimart != nil || !isUsagePricingUnavailableError(err) {
 			return err
 		}
 		logger.L().With(
@@ -287,7 +396,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		result.UpstreamResponseModelConflict,
 		result.ImageCount > 0 || result.VideoCount > 0 || result.WebSearchCalls > 0 ||
 			result.AudioUsage != nil || result.SearchCount > 0,
-	); responseModel != "" && !strings.EqualFold(responseModel, baselineBillingModel) {
+	); apimart == nil && responseModel != "" && !strings.EqualFold(responseModel, baselineBillingModel) {
 		if identified, responseChannelPriced := s.hasIdentifiedOpenAIResponsePricing(ctx, responseModel, apiKey); identified {
 			responseModels := s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, usageBillingModelCandidates(responseModel))
 			responseCost, responseErr := s.calculateOpenAIRecordUsageCost(
@@ -310,7 +419,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	// Free Fast changes only the customer charge. Keep priority TotalCost and
 	// service_tier for upstream accounting, but evaluate ActualCost once more at
 	// the Standard tier using the same channel, peak, and long-context policy.
-	if groupBillsOpenAIFastAtStandard(apiKey, billingAccount, serviceTier) {
+	if apimart == nil && groupBillsOpenAIFastAtStandard(apiKey, billingAccount, serviceTier) {
 		standardCost, standardErr := s.calculateOpenAIRecordUsageCost(
 			ctx,
 			result,
@@ -344,6 +453,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	durationMs := int(result.Duration.Milliseconds())
 	accountRateMultiplier := account.BillingRateMultiplier()
 	requestID := resolveUsageBillingRequestID(ctx, result.RequestID)
+	if apimart != nil {
+		requestID = apimart.BillingRequestID(ctx, account.ID, apiKey.MemberID != nil)
+	}
 	if result.OpenAIWSMode {
 		if upstreamRequestID := strings.TrimSpace(result.RequestID); upstreamRequestID != "" {
 			requestID = upstreamRequestID
@@ -509,6 +621,10 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 
 	resolvedGroupID := usageGroupID(ctx, apiKey)
+	if apimart != nil {
+		upstreamTaskID := apimartUsageTaskID(apimart.taskID)
+		usageLog.UpstreamRequestID = &upstreamTaskID
+	}
 	// 添加 SessionID（客户端显式会话标识；缺失/无效时保持 nil）
 	usageLog.SessionID = optionalTrimmedStringPtr(input.SessionID)
 
@@ -529,6 +645,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	applyUpstreamExpectedCost(usageLog, account, upstreamBaseCost, firstUsageBillingModel(upstreamBillingModels))
 
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+		if apimart != nil {
+			return errors.New("APIMart image requires real billing")
+		}
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
 		logger.LegacyPrintf("service.openai_gateway", "[SIMPLE MODE] Usage recorded (not billed): user=%d, tokens=%d", usageLog.UserID, usageLog.TotalTokens())
 		s.deferredService.ScheduleLastUsedUpdate(account.ID)
@@ -542,6 +661,13 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		quotaPlatform = PlatformFromAPIKey(apiKey)
 	}
 
+	payloadFingerprint := resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash)
+	if apimart != nil {
+		// The enterprise receipt keeps its admission identity. Bind the task
+		// and modality counts to the fingerprint so it cannot settle a new job.
+		payloadFingerprint = HashUsageRequestPayload([]byte(fmt.Sprintf("%s|%s|%d|%d", payloadFingerprint,
+			apimart.taskID, tokens.ImageInputTokens, tokens.ImageOutputTokens)))
+	}
 	usageLogPersisted, billingErr := func() (bool, error) {
 		persisted, err := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
 			Cost:                  cost,
@@ -549,11 +675,12 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			APIKey:                apiKey,
 			Account:               account,
 			Subscription:          subscription,
-			RequestPayloadHash:    resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
+			RequestPayloadHash:    payloadFingerprint,
 			IsSubscriptionBill:    isSubscriptionBilling,
 			AccountRateMultiplier: accountRateMultiplier,
 			APIKeyService:         input.APIKeyService,
 			Platform:              quotaPlatform,
+			RequireAtomicUsageLog: apimart != nil,
 		}, s.billingDeps(), s.usageBillingRepo)
 		return persisted, err
 	}()
@@ -562,13 +689,16 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		// Enterprise member settlement and attribution must remain atomic. A
 		// standalone unsettled log would persist member usage without the matching
 		// member-budget transaction, so keep the fail-closed contract for members.
-		if apiKey.MemberID == nil {
+		if apiKey.MemberID == nil && apimart == nil {
 			usageLog.ActualCost = 0
 			writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
 		}
 		return billingErr
 	}
 	if !usageLogPersisted {
+		if apimart != nil {
+			return errors.New("APIMart image billing did not commit its usage row")
+		}
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
 	}
 

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
@@ -82,6 +83,7 @@ type postUsageBillingParams struct {
 	AccountRateMultiplier float64
 	APIKeyService         APIKeyQuotaUpdater
 	Platform              string // 来自 APIKey 关联 Group 的平台标识
+	RequireAtomicUsageLog bool
 }
 
 // PlatformFromAPIKey 从 APIKey 关联的 Group 推导 platform 名称。
@@ -287,6 +289,10 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 		AccountType:        p.Account.Type,
 		RequestPayloadHash: strings.TrimSpace(p.RequestPayloadHash),
 	}
+	if p.RequireAtomicUsageLog {
+		cmd.UsageLog = usageLog
+		cmd.RequireAtomicUsageLog = true
+	}
 	if p.APIKey.MemberID != nil && p.APIKey.Member != nil {
 		cmd.MemberID = p.APIKey.MemberID
 		cmd.MemberBudgetRequestID = EnterpriseMemberBudgetRequestID(p.APIKey.ID, requestID)
@@ -344,6 +350,9 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 
 	cmd := buildUsageBillingCommand(requestID, usageLog, p)
 	if cmd == nil || cmd.RequestID == "" || repo == nil {
+		if p.RequireAtomicUsageLog {
+			return false, errors.New("atomic usage billing is unavailable")
+		}
 		if p.APIKey != nil && p.APIKey.MemberID != nil {
 			return false, ErrEnterpriseMemberUsagePersistenceUnavailable
 		}

@@ -462,3 +462,94 @@ func TestImageTaskServiceMapsStoreFailures(t *testing.T) {
 	_, err := svc.Create(context.Background(), ImageTaskOwner{UserID: 1, APIKeyID: 2})
 	require.ErrorIs(t, err, ErrImageTaskUnavailable)
 }
+
+func TestImageTaskAPIMartStagedResultRequiresCommittedUsage(t *testing.T) {
+	ctx := context.Background()
+	owner := ImageTaskOwner{UserID: 7, APIKeyID: 9}
+	result := json.RawMessage(`{"created":123,"data":[{"url":"https://example.test/image.png"}]}`)
+	for _, name := range []string{"wallet", "enterprise pending settlement", "enterprise released"} {
+		t.Run(name, func(t *testing.T) {
+			store := &imageTaskMemoryStore{}
+			svc := NewImageTaskServiceWithUploader(store, nil, time.Hour, time.Minute)
+			receipts := &imageTaskBudgetRecoveryStub{}
+			svc.ConfigureBudgetRecovery(receipts)
+			var budget *ImageTaskBudgetLink
+			if name != "wallet" {
+				budget = &ImageTaskBudgetLink{RequestID: "9:client:example", MemberID: 12, HeldUSD: 1}
+			}
+			created, err := svc.CreateWithBudget(ctx, owner, budget)
+			require.NoError(t, err)
+			require.NoError(t, svc.MarkExecuting(ctx, created.ID))
+			require.NoError(t, svc.StageAPIMartResult(ctx, created.ID, "settlement-id", "task_exact", result, nil))
+
+			var committed bool
+			var lookupErr error
+			var lookups int
+			svc.ConfigureAPIMartChargeLookup(func(_ context.Context, apiKeyID int64, billingRequestID, upstreamTaskID string) (bool, error) {
+				lookups++
+				require.Equal(t, owner.APIKeyID, apiKeyID)
+				require.Equal(t, "settlement-id", billingRequestID)
+				require.Equal(t, "task_exact", upstreamTaskID)
+				return committed, lookupErr
+			})
+
+			_, err = svc.Get(ctx, ImageTaskOwner{UserID: owner.UserID, APIKeyID: 10}, created.ID)
+			require.ErrorIs(t, err, ErrImageTaskNotFound)
+			require.Zero(t, lookups)
+			pending, err := svc.Get(ctx, owner, created.ID)
+			require.NoError(t, err)
+			require.Equal(t, ImageTaskStatusProcessing, pending.Status)
+			require.Equal(t, "finalizing", pending.Phase)
+			require.Empty(t, pending.ImageURL)
+			require.Empty(t, pending.Result)
+			require.NotNil(t, store.task.StagedAPIMartResult)
+
+			lookupErr = errors.New("temporary SQL outage")
+			store.task.RecoverAfter = time.Now().Add(-time.Second).Unix()
+			recovered, err := svc.RecoverStale(ctx, 10)
+			require.NoError(t, err)
+			require.Zero(t, recovered)
+			require.Equal(t, ImageTaskPhaseRecovering, store.task.Phase)
+			require.NotNil(t, store.task.StagedAPIMartResult)
+
+			lookupErr = nil
+			if budget != nil {
+				// A delayed enterprise outbox may commit after the original task TTL.
+				receipts.receipt = &EnterpriseMemberBudgetReservation{
+					RequestID: budget.RequestID, TaskID: created.ID, Status: "ambiguous",
+				}
+				if name == "enterprise released" {
+					receipts.receipt.Status = "released"
+				}
+				store.task.CreatedAt = time.Now().Add(-2 * time.Hour).Unix()
+				store.task.RecoverAfter = time.Now().Add(-time.Second).Unix()
+				recovered, err = svc.RecoverStale(ctx, 10)
+				require.NoError(t, err)
+				if receipts.receipt.Status == "released" {
+					require.Equal(t, 1, recovered)
+					failed, err := svc.Get(ctx, owner, created.ID)
+					require.NoError(t, err)
+					require.Equal(t, ImageTaskStatusFailed, failed.Status)
+					require.Equal(t, ImageTaskBudgetStatusReleased, failed.Budget.Status)
+					require.Empty(t, failed.Result)
+					require.Nil(t, store.task.StagedAPIMartResult)
+					return
+				}
+				require.Zero(t, recovered)
+				require.NotNil(t, store.task.StagedAPIMartResult)
+			}
+
+			committed = true
+			completed, err := svc.Get(ctx, owner, created.ID)
+			require.NoError(t, err)
+			require.Equal(t, ImageTaskStatusCompleted, completed.Status)
+			require.Equal(t, http.StatusOK, completed.HTTPStatus)
+			require.Equal(t, "https://example.test/image.png", completed.ImageURL)
+			require.JSONEq(t, string(result), string(completed.Result))
+			require.Nil(t, store.task.StagedAPIMartResult)
+			if budget != nil {
+				require.Equal(t, ImageTaskBudgetStatusSettled, completed.Budget.Status)
+			}
+		})
+	}
+}
