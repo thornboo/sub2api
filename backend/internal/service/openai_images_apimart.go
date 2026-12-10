@@ -3,10 +3,14 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -31,6 +35,9 @@ const (
 	apimartImageTaskTimeout  = 4 * time.Minute
 	apimartImageCallTimeout  = 30 * time.Second
 	apimartImagePollInterval = 3 * time.Second
+	apimartSunburstMaxImages = 16
+	apimartMAIMaxImages      = 5
+	apimartImageDataMaxBytes = 20 << 20
 )
 
 var apimartImageTaskID = regexp.MustCompile("^task[_-][A-Za-z0-9_-]{1,128}$")
@@ -162,6 +169,10 @@ func (s *OpenAIGatewayService) ForwardAPIMartImages(
 	if err != nil {
 		return nil, apimartImageError(c, http.StatusServiceUnavailable, "apimart_channel_pricing_required", "APIMart images require complete channel Token pricing", "", false)
 	}
+	hasReferences := gjson.GetBytes(payload, "image_urls").Exists()
+	if hasReferences && (pricing.channelPricing == nil || !validAPIMartPrice(pricing.channelPricing.ImageInputPrice)) {
+		return nil, apimartImageError(c, http.StatusServiceUnavailable, "apimart_channel_pricing_required", "APIMart image edits require an image input Token price", "", false)
+	}
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
 		return nil, apimartImageError(c, http.StatusServiceUnavailable, "apimart_credentials_unavailable", "APIMart credentials are unavailable", "", false)
@@ -190,7 +201,7 @@ func (s *OpenAIGatewayService) ForwardAPIMartImages(
 	if err != nil {
 		return nil, err
 	}
-	usage, err := parseAPIMartImageUsage(task.Usage)
+	usage, err := parseAPIMartImageUsage(task.Usage, hasReferences)
 	if err != nil {
 		return nil, apimartImageError(c, http.StatusBadGateway, "apimart_usage_unavailable", "APIMart did not report verifiable Token usage for the image", task.ID, true)
 	}
@@ -231,46 +242,198 @@ func (s *OpenAIGatewayService) ForwardAPIMartImages(
 }
 
 type apimartImagePayload struct {
-	Model      string `json:"model"`
-	Prompt     string `json:"prompt"`
-	N          int    `json:"n"`
-	Size       string `json:"size,omitempty"`
-	Resolution string `json:"resolution,omitempty"`
-	Quality    string `json:"quality,omitempty"`
+	Model      string   `json:"model"`
+	Prompt     string   `json:"prompt"`
+	N          int      `json:"n"`
+	Size       string   `json:"size,omitempty"`
+	Resolution string   `json:"resolution,omitempty"`
+	Quality    string   `json:"quality,omitempty"`
+	ImageURLs  []string `json:"image_urls,omitempty"`
+	MaskURL    string   `json:"mask_url,omitempty"`
+}
+
+type apimartImageJSONRequest struct {
+	apimartImagePayload
+	Stream         bool              `json:"stream"`
+	ResponseFormat string            `json:"response_format"`
+	Images         []apimartImageRef `json:"images"`
+	Mask           *apimartImageRef  `json:"mask"`
+}
+
+type apimartImageRef struct {
+	ImageURL string `json:"image_url"`
+	FileID   string `json:"file_id"`
 }
 
 func buildAPIMartImageRequest(body []byte, parsed *OpenAIImagesRequest, model string) ([]byte, error) {
-	if parsed == nil || parsed.Multipart || parsed.Endpoint != openAIImagesGenerationsEndpoint {
+	if parsed == nil {
 		return nil, invalidAPIMartImageRequest("", "APIMart supports JSON text-to-image generation")
 	}
-	if !gjson.ValidBytes(body) || !uniqueAPIMartJSONObject(gjson.ParseBytes(body)) {
-		return nil, invalidAPIMartImageRequest("", "APIMart image parameters must be a JSON object with unique fields")
+	if parsed.IsEdits() || parsed.Multipart && len(parsed.Uploads) > 0 || apimartJSONHasImageInput(body) {
+		return buildAPIMartImageEditRequest(body, parsed, model)
 	}
-	var request struct {
-		apimartImagePayload
-		Stream         bool   `json:"stream"`
-		ResponseFormat string `json:"response_format"`
+	if parsed.Multipart || parsed.Endpoint != openAIImagesGenerationsEndpoint {
+		return nil, invalidAPIMartImageRequest("", "APIMart supports JSON text-to-image generation")
 	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil {
-		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &typeErr) && typeErr.Field != "" {
-			return nil, invalidAPIMartImageRequest(typeErr.Field, "Invalid APIMart image parameter type")
+	var request apimartImageJSONRequest
+	if err := decodeAPIMartImageJSON(body, &request); err != nil {
+		return nil, err
+	}
+	if len(request.Images) > 0 || request.Mask != nil || request.MaskURL != "" || len(request.ImageURLs) > 0 {
+		return nil, invalidAPIMartImageRequest("image_urls", "APIMart image edits require a reference image")
+	}
+	return finalizeAPIMartImagePayload(request, parsed, model, body)
+}
+
+func buildAPIMartImageEditRequest(body []byte, parsed *OpenAIImagesRequest, model string) ([]byte, error) {
+	if parsed.Endpoint != openAIImagesGenerationsEndpoint && parsed.Endpoint != openAIImagesEditsEndpoint {
+		return nil, invalidAPIMartImageRequest("", "APIMart image edits require a reference image")
+	}
+	var request apimartImageJSONRequest
+	if parsed.Multipart {
+		request.Prompt = parsed.Prompt
+		request.N = parsed.N
+		request.Size = parsed.Size
+		request.Quality = parsed.Quality
+		request.Stream = parsed.Stream
+		request.ResponseFormat = parsed.ResponseFormat
+		resolution, err := apimartMultipartText(body, parsed.ContentType, "resolution")
+		if err != nil {
+			return nil, err
 		}
-		if name, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
-			param, _ := strconv.Unquote(name)
-			if len(param) > 64 {
-				param = ""
+		request.Resolution = resolution
+	} else if err := decodeAPIMartImageJSON(body, &request); err != nil {
+		return nil, err
+	}
+
+	images := make([]string, 0, len(parsed.InputImageURLs)+len(parsed.Uploads)+len(request.ImageURLs)+len(request.Images))
+	seen := make(map[string]struct{})
+	addImage := func(raw string) error {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return invalidAPIMartImageRequest("image_urls", "APIMart image edits require a reference image")
+		}
+		if err := validateAPIMartImageReference(raw, false); err != nil {
+			return invalidAPIMartImageRequest("image_urls", "APIMart reference images must be public HTTPS URLs or image data URLs")
+		}
+		if _, ok := seen[raw]; ok {
+			return nil
+		}
+		seen[raw] = struct{}{}
+		images = append(images, raw)
+		return nil
+	}
+	for _, imageURL := range parsed.InputImageURLs {
+		if err := addImage(imageURL); err != nil {
+			return nil, err
+		}
+	}
+	for _, upload := range parsed.Uploads {
+		dataURL, err := apimartUploadDataURL(upload, false)
+		if err != nil {
+			return nil, invalidAPIMartImageRequest("image", "APIMart reference images must be PNG, JPEG, WebP, or GIF up to 20MB")
+		}
+		if err := addImage(dataURL); err != nil {
+			return nil, err
+		}
+	}
+	if !parsed.Multipart {
+		for _, imageURL := range request.ImageURLs {
+			if err := addImage(imageURL); err != nil {
+				return nil, err
 			}
-			return nil, invalidAPIMartImageRequest(param, "Unsupported APIMart image parameter")
 		}
-		return nil, invalidAPIMartImageRequest("", "Invalid APIMart image request")
+		for _, image := range request.Images {
+			if image.FileID != "" {
+				return nil, invalidAPIMartImageRequest("file_id", "APIMart reference images do not accept file_id")
+			}
+			if err := addImage(image.ImageURL); err != nil {
+				return nil, err
+			}
+		}
 	}
-	if request.Stream || parsed.Stream {
+	limit := apimartSunburstMaxImages
+	if model == apimartMAIModel {
+		limit = apimartMAIMaxImages
+	}
+	if len(images) == 0 {
+		return nil, invalidAPIMartImageRequest("image_urls", "APIMart image edits require a reference image")
+	}
+	if len(images) > limit {
+		return nil, invalidAPIMartImageRequest("image_urls", fmt.Sprintf("APIMart accepts at most %d reference images for this model", limit))
+	}
+
+	mask, err := apimartEditMask(body, parsed, request)
+	if err != nil {
+		return nil, err
+	}
+	if mask != "" && model == apimartMAIModel {
+		return nil, invalidAPIMartImageRequest("mask", "mai-image-2.7 does not accept a mask")
+	}
+	request.ImageURLs = images
+	request.MaskURL = mask
+	request.Images = nil
+	request.Mask = nil
+	return finalizeAPIMartImagePayload(request, parsed, model, body)
+}
+
+func apimartEditMask(body []byte, parsed *OpenAIImagesRequest, request apimartImageJSONRequest) (string, error) {
+	mask := strings.TrimSpace(parsed.MaskImageURL)
+	if parsed.MaskUpload != nil {
+		dataURL, err := apimartUploadDataURL(*parsed.MaskUpload, true)
+		if err != nil {
+			return "", invalidAPIMartImageRequest("mask", "APIMart masks must be PNG data up to 20MB")
+		}
+		if mask != "" && mask != dataURL {
+			return "", invalidAPIMartImageRequest("mask", "APIMart accepts one mask")
+		}
+		mask = dataURL
+	}
+	if parsed.Multipart {
+		if mask != "" {
+			if err := validateAPIMartImageReference(mask, true); err != nil {
+				return "", invalidAPIMartImageRequest("mask", "APIMart masks must be public HTTPS URLs or PNG data URLs")
+			}
+		}
+		return mask, nil
+	}
+	if request.Mask != nil {
+		if request.Mask.FileID != "" {
+			return "", invalidAPIMartImageRequest("file_id", "APIMart masks do not accept file_id")
+		}
+		jsonMask := strings.TrimSpace(request.Mask.ImageURL)
+		if jsonMask != "" && mask != "" && jsonMask != mask {
+			return "", invalidAPIMartImageRequest("mask", "APIMart accepts one mask")
+		}
+		if mask == "" {
+			mask = jsonMask
+		}
+	}
+	if jsonMask := strings.TrimSpace(request.MaskURL); jsonMask != "" {
+		if mask != "" && jsonMask != mask {
+			return "", invalidAPIMartImageRequest("mask", "APIMart accepts one mask")
+		}
+		if mask == "" {
+			mask = jsonMask
+		}
+	}
+	if mask == "" && gjson.GetBytes(body, "mask").Exists() && request.Mask == nil {
+		return "", invalidAPIMartImageRequest("mask", "APIMart masks must be a PNG URL")
+	}
+	if mask != "" {
+		if err := validateAPIMartImageReference(mask, true); err != nil {
+			return "", invalidAPIMartImageRequest("mask", "APIMart masks must be public HTTPS URLs or PNG data URLs")
+		}
+	}
+	return mask, nil
+}
+
+func finalizeAPIMartImagePayload(request apimartImageJSONRequest, parsed *OpenAIImagesRequest, model string, body []byte) ([]byte, error) {
+	if request.Stream || parsed != nil && parsed.Stream {
 		return nil, invalidAPIMartImageRequest("stream", "APIMart images support non-streaming requests")
 	}
-	if (gjson.GetBytes(body, "n").Exists() && request.N != 1) || parsed.N > 1 {
+	nSpecified := parsed != nil && parsed.N > 1 || gjson.ValidBytes(body) && gjson.GetBytes(body, "n").Exists() && request.N != 1
+	if nSpecified {
 		return nil, invalidAPIMartImageRequest("n", "APIMart images require n=1")
 	}
 	if format := strings.ToLower(strings.TrimSpace(request.ResponseFormat)); format != "" && format != "url" {
@@ -283,6 +446,7 @@ func buildAPIMartImageRequest(body []byte, parsed *OpenAIImagesRequest, model st
 	payload.Size = strings.ToLower(strings.TrimSpace(payload.Size))
 	payload.Resolution = strings.ToLower(strings.TrimSpace(payload.Resolution))
 	payload.Quality = strings.ToLower(strings.TrimSpace(payload.Quality))
+	payload.MaskURL = strings.TrimSpace(payload.MaskURL)
 	maxPrompt := 32_000
 	if model == apimartMAIModel {
 		maxPrompt = 20_000
@@ -308,6 +472,141 @@ func buildAPIMartImageRequest(body []byte, parsed *OpenAIImagesRequest, model st
 		return nil, invalidAPIMartImageRequest("size", "Use a supported aspect ratio or exact image dimensions without resolution")
 	}
 	return json.Marshal(payload)
+}
+
+func apimartJSONHasImageInput(body []byte) bool {
+	if !gjson.ValidBytes(body) {
+		return false
+	}
+	value := gjson.ParseBytes(body)
+	return value.Get("image_urls").Exists() || value.Get("images").Exists() || value.Get("mask").Exists() || value.Get("mask_url").Exists()
+}
+
+func decodeAPIMartImageJSON(body []byte, dest any) error {
+	if !gjson.ValidBytes(body) || !uniqueAPIMartJSONObject(gjson.ParseBytes(body)) {
+		return invalidAPIMartImageRequest("", "APIMart image parameters must be a JSON object with unique fields")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dest); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) && typeErr.Field != "" {
+			return invalidAPIMartImageRequest(typeErr.Field, "Invalid APIMart image parameter type")
+		}
+		if name, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
+			param, _ := strconv.Unquote(name)
+			if len(param) > 64 {
+				param = ""
+			}
+			return invalidAPIMartImageRequest(param, "Unsupported APIMart image parameter")
+		}
+		return invalidAPIMartImageRequest("", "Invalid APIMart image request")
+	}
+	return nil
+}
+
+func apimartMultipartText(body []byte, contentType, name string) (string, error) {
+	if len(body) == 0 {
+		return "", nil
+	}
+	mediaType, params, err := mime.ParseMediaType(contentType)
+	if err != nil || !strings.EqualFold(mediaType, "multipart/form-data") {
+		return "", invalidAPIMartImageRequest("", "APIMart image edits require a reference image")
+	}
+	boundary := strings.TrimSpace(params["boundary"])
+	if boundary == "" {
+		return "", invalidAPIMartImageRequest("", "APIMart image edits require a reference image")
+	}
+	reader := multipart.NewReader(bytes.NewReader(body), boundary)
+	var value string
+	found := false
+	for {
+		part, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", invalidAPIMartImageRequest("", "Invalid APIMart image request")
+		}
+		formName := strings.TrimSpace(part.FormName())
+		data, readErr := io.ReadAll(io.LimitReader(part, 4096))
+		_ = part.Close()
+		if readErr != nil || formName != name || part.FileName() != "" {
+			continue
+		}
+		if found {
+			return "", invalidAPIMartImageRequest(name, "APIMart image parameters must not repeat fields")
+		}
+		found = true
+		value = strings.TrimSpace(string(data))
+	}
+	return value, nil
+}
+
+func apimartUploadDataURL(upload OpenAIImagesUpload, mask bool) (string, error) {
+	if len(upload.Data) == 0 || len(upload.Data) > apimartImageDataMaxBytes {
+		return "", errors.New("invalid APIMart image upload")
+	}
+	media := strings.ToLower(strings.TrimSpace(upload.ContentType))
+	if parsed, _, err := mime.ParseMediaType(media); err == nil {
+		media = parsed
+	}
+	if media == "" || media == "application/octet-stream" {
+		media = http.DetectContentType(upload.Data)
+	}
+	if !allowedAPIMartImageMedia(media, mask) {
+		return "", errors.New("unsupported APIMart image media type")
+	}
+	return "data:" + media + ";base64," + base64.StdEncoding.EncodeToString(upload.Data), nil
+}
+
+func validateAPIMartImageReference(raw string, mask bool) error {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(strings.ToLower(raw), "data:") {
+		return validateAPIMartDataImage(raw, mask)
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || parsed.Opaque != "" {
+		return errors.New("invalid APIMart image URL")
+	}
+	if port := parsed.Port(); port != "" && port != "443" {
+		return errors.New("invalid APIMart image URL port")
+	}
+	if err := rejectPrivateImageHost(raw); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateAPIMartDataImage(raw string, mask bool) error {
+	header, payload, ok := strings.Cut(raw[len("data:"):], ",")
+	if !ok || payload == "" || strings.Contains(payload, ",") {
+		return errors.New("invalid APIMart image data URL")
+	}
+	media, encoding, ok := strings.Cut(header, ";")
+	if !ok || !strings.EqualFold(encoding, "base64") || !allowedAPIMartImageMedia(strings.ToLower(media), mask) {
+		return errors.New("unsupported APIMart image data URL")
+	}
+	if len(payload) > apimartImageDataMaxBytes/3*4+4 {
+		return errors.New("APIMart image data URL is too large")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil || len(decoded) == 0 || len(decoded) > apimartImageDataMaxBytes {
+		return errors.New("invalid APIMart image data URL")
+	}
+	return nil
+}
+
+func allowedAPIMartImageMedia(media string, mask bool) bool {
+	if mask {
+		return media == "image/png"
+	}
+	switch media {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return true
+	default:
+		return false
+	}
 }
 
 func validAPIMartImageSize(size, resolution string, mai bool) bool {
@@ -570,7 +869,7 @@ func apimartImageRetryAfter(header string) time.Duration {
 
 // The customer is charged from the observed split. Costs and Credits do not
 // identify the token categories, even if paired with a finished image.
-func parseAPIMartImageUsage(raw []byte) (OpenAIUsage, error) {
+func parseAPIMartImageUsage(raw []byte, hasReferenceImages bool) (OpenAIUsage, error) {
 	value := gjson.ParseBytes(raw)
 	input := value.Get("input_tokens_details")
 	output := value.Get("output_tokens_details")
@@ -581,8 +880,9 @@ func parseAPIMartImageUsage(raw []byte) (OpenAIUsage, error) {
 	inputTokens, inputOK := apimartUsageCount(value.Get("input_tokens"))
 	textInput, textOK := apimartUsageCount(input.Get("text_tokens"))
 	imageInput, imageOK := apimartUsageCount(input.Get("image_tokens"))
-	// This adapter submits text-to-image requests without reference images.
-	if !inputOK || !textOK || !imageOK || imageInput != 0 || textInput != inputTokens {
+	// Reference images must be billed as image input. Text-to-image stays at zero.
+	if !inputOK || !textOK || !imageOK || textInput+imageInput != inputTokens ||
+		hasReferenceImages && imageInput <= 0 || !hasReferenceImages && imageInput != 0 {
 		return OpenAIUsage{}, errors.New("invalid APIMart image input Token split")
 	}
 	outputTokens, outputOK := apimartUsageCount(value.Get("output_tokens"))
@@ -614,11 +914,18 @@ func parseAPIMartImageUsage(raw []byte) (OpenAIUsage, error) {
 	if err != nil {
 		return OpenAIUsage{}, err
 	}
-	return OpenAIUsage{InputTokens: inputTokens, OutputTokens: outputTokens, CacheReadInputTokens: cacheRead, ImageOutputTokens: imageOutput}, nil
+	return OpenAIUsage{
+		InputTokens: inputTokens, OutputTokens: outputTokens, CacheReadInputTokens: cacheRead,
+		ImageInputTokens: imageInput, ImageOutputTokens: imageOutput,
+	}, nil
 }
 
 func apimartPublicImageUsage(usage OpenAIUsage) map[string]any {
-	input := map[string]int{"text_tokens": usage.InputTokens, "image_tokens": usage.ImageInputTokens}
+	textTokens := usage.InputTokens - usage.ImageInputTokens
+	if textTokens < 0 {
+		textTokens = 0
+	}
+	input := map[string]int{"text_tokens": textTokens, "image_tokens": usage.ImageInputTokens}
 	if usage.CacheReadInputTokens > 0 {
 		input["cached_tokens"] = usage.CacheReadInputTokens
 	}

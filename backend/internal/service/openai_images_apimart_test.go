@@ -269,7 +269,7 @@ func TestAPIMartProviderBuildsModelSpecificRequests(t *testing.T) {
 		{apimartMAIModel, `{"prompt":"A lake","quality":"high"}`, "quality"},
 		{apimartSunburstModel, `{"prompt":"A lake","stream":true}`, "stream"},
 		{apimartSunburstModel, `{"prompt":"A lake","n":2}`, "n"},
-		{apimartSunburstModel, `{"prompt":"A lake","image_urls":["https://example.com/ref.png"]}`, "image_urls"},
+		{apimartSunburstModel, `{"prompt":"A lake","image_urls":["http://example.com/ref.png"]}`, "image_urls"},
 		{apimartSunburstModel, `{"prompt":"A lake","response_format":"b64_json"}`, "response_format"},
 		{apimartSunburstModel, `{"prompt":"A lake","prompt":"conflict"}`, ""},
 		{apimartSunburstModel, `{"Prompt":"A lake"}`, ""},
@@ -280,17 +280,65 @@ func TestAPIMartProviderBuildsModelSpecificRequests(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, requestError.StatusCode)
 		require.Equal(t, test.param, requestError.Param)
 	}
-	_, err = buildAPIMartImageRequest([]byte(`{"prompt":"A lake"}`), &OpenAIImagesRequest{Endpoint: openAIImagesEditsEndpoint}, apimartSunburstModel)
+	_, err = buildAPIMartImageRequest([]byte(`{"prompt":"A lake"}`), &OpenAIImagesRequest{Endpoint: openAIImagesEditsEndpoint, N: 1}, apimartSunburstModel)
 	require.Error(t, err)
+
+	editBody := []byte(`{"model":"alias","prompt":"Make the bicycle blue","images":[{"image_url":"https://cdn.example.com/bicycle.png"}],"resolution":"2k","quality":"high"}`)
+	edit := &OpenAIImagesRequest{
+		Endpoint: openAIImagesEditsEndpoint, Prompt: "Make the bicycle blue", N: 1,
+		InputImageURLs: []string{"https://cdn.example.com/bicycle.png"},
+	}
+	payload, err = buildAPIMartImageRequest(editBody, edit, apimartSunburstModel)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"model":"gpt-image-2.6-sunburst","prompt":"Make the bicycle blue","n":1,"resolution":"2k","quality":"high","image_urls":["https://cdn.example.com/bicycle.png"]}`, string(payload))
+
+	maiEdit := []byte(`{"prompt":"Make the bicycle blue","image_urls":["https://cdn.example.com/bicycle.png","https://cdn.example.com/dog.png"]}`)
+	payload, err = buildAPIMartImageRequest(maiEdit, &OpenAIImagesRequest{Endpoint: openAIImagesGenerationsEndpoint, Prompt: "Make the bicycle blue", N: 1}, apimartMAIModel)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"model":"mai-image-2.7","prompt":"Make the bicycle blue","n":1,"image_urls":["https://cdn.example.com/bicycle.png","https://cdn.example.com/dog.png"]}`, string(payload))
+
+	upload := OpenAIImagesUpload{ContentType: "image/png", Data: []byte("png-bytes")}
+	multipartEdit := &OpenAIImagesRequest{
+		Endpoint: openAIImagesEditsEndpoint, Multipart: true, ContentType: "multipart/form-data; boundary=unused",
+		Prompt: "Make the bicycle blue", N: 1, Uploads: []OpenAIImagesUpload{upload},
+	}
+	payload, err = buildAPIMartImageRequest(nil, multipartEdit, apimartSunburstModel)
+	require.NoError(t, err)
+	require.Contains(t, string(payload), `"image_urls":["data:image/png;base64,`)
+
+	maskBody := []byte(`{"prompt":"Replace the label","image_urls":["https://cdn.example.com/product.png"],"mask_url":"https://cdn.example.com/mask.png","quality":"high"}`)
+	payload, err = buildAPIMartImageRequest(maskBody, &OpenAIImagesRequest{Endpoint: openAIImagesGenerationsEndpoint, Prompt: "Replace the label", N: 1}, apimartSunburstModel)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"model":"gpt-image-2.6-sunburst","prompt":"Replace the label","n":1,"quality":"high","image_urls":["https://cdn.example.com/product.png"],"mask_url":"https://cdn.example.com/mask.png"}`, string(payload))
+
+	_, err = buildAPIMartImageRequest(maiEdit, &OpenAIImagesRequest{
+		Endpoint: openAIImagesGenerationsEndpoint, Prompt: "Make the bicycle blue", N: 1,
+		MaskImageURL: "https://cdn.example.com/mask.png",
+	}, apimartMAIModel)
+	var requestError *OpenAIImagesUpstreamError
+	require.ErrorAs(t, err, &requestError)
+	require.Equal(t, "mask", requestError.Param)
 }
 
 func TestAPIMartProviderRequiresActualUsageWithTokenSplit(t *testing.T) {
-	usage, err := parseAPIMartImageUsage([]byte(apimartProviderTestUsage))
+	usage, err := parseAPIMartImageUsage([]byte(apimartProviderTestUsage), false)
 	require.NoError(t, err)
 	require.Equal(t, OpenAIUsage{InputTokens: 25, OutputTokens: 640, ImageOutputTokens: 640}, usage)
 
+	withImageInput := strings.Replace(apimartProviderTestUsage, `"input_tokens":25`, `"input_tokens":40`, 1)
+	withImageInput = strings.Replace(withImageInput, `"total_tokens":665`, `"total_tokens":680`, 1)
+	withImageInput = strings.Replace(withImageInput, `"text_tokens":25,"image_tokens":0`, `"text_tokens":25,"image_tokens":15`, 1)
+	usage, err = parseAPIMartImageUsage([]byte(withImageInput), true)
+	require.NoError(t, err)
+	require.Equal(t, OpenAIUsage{InputTokens: 40, OutputTokens: 640, ImageInputTokens: 15, ImageOutputTokens: 640}, usage)
+	require.Equal(t, 25, apimartPublicImageUsage(usage)["input_tokens_details"].(map[string]int)["text_tokens"])
+	_, err = parseAPIMartImageUsage([]byte(withImageInput), false)
+	require.Error(t, err)
+	_, err = parseAPIMartImageUsage([]byte(apimartProviderTestUsage), true)
+	require.Error(t, err)
+
 	withTextCache := strings.Replace(apimartProviderTestUsage, `{"text_tokens":25,"image_tokens":0}`, `{"text_tokens":25,"image_tokens":0,"cached_tokens":5,"cached_tokens_details":{"text_tokens":5,"image_tokens":0}}`, 1)
-	usage, err = parseAPIMartImageUsage([]byte(withTextCache))
+	usage, err = parseAPIMartImageUsage([]byte(withTextCache), false)
 	require.NoError(t, err)
 	require.EqualValues(t, 5, usage.CacheReadInputTokens)
 
@@ -306,7 +354,7 @@ func TestAPIMartProviderRequiresActualUsageWithTokenSplit(t *testing.T) {
 		strings.Replace(apimartProviderTestUsage, `"image_tokens":640`, `"image_tokens":639`, 1),
 		strings.Replace(apimartProviderTestUsage, `"image_tokens":640`, `"image_tokens":"640"`, 1),
 	} {
-		_, err := parseAPIMartImageUsage([]byte(bad))
+		_, err := parseAPIMartImageUsage([]byte(bad), false)
 		require.Error(t, err, bad)
 	}
 }
