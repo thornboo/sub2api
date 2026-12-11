@@ -84,9 +84,11 @@ type OpenAIImagesRequest struct {
 	HasNativeOptions   bool
 	RequiredCapability OpenAIImagesCapability
 	InputImageURLs     []string
+	APIMartNativeInput bool
 	MaskImageURL       string
 	Uploads            []OpenAIImagesUpload
 	MaskUpload         *OpenAIImagesUpload
+	MarkupUpload       *OpenAIImagesUpload
 	Body               []byte
 	bodyHash           string
 }
@@ -134,6 +136,11 @@ func (r *OpenAIImagesRequest) moderationImages() []map[string]string {
 	}
 	if r.MaskUpload != nil {
 		if dataURL := r.MaskUpload.ModerationDataURL(); dataURL != "" {
+			images = append(images, map[string]string{"image_url": dataURL})
+		}
+	}
+	if r.MarkupUpload != nil {
+		if dataURL := r.MarkupUpload.ModerationDataURL(); dataURL != "" {
 			images = append(images, map[string]string{"image_url": dataURL})
 		}
 	}
@@ -276,6 +283,20 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 		v := int(partialImages.Int())
 		req.PartialImages = &v
 	}
+	if isAPIMartImageModel(strings.ToLower(req.Model)) {
+		if urls := gjson.GetBytes(body, "image_urls"); urls.Exists() {
+			if !urls.IsArray() {
+				return fmt.Errorf("invalid image_urls field type")
+			}
+			for _, item := range urls.Array() {
+				if item.Type != gjson.String || strings.TrimSpace(item.String()) == "" {
+					return fmt.Errorf("image_urls must contain non-empty URLs")
+				}
+				req.InputImageURLs = append(req.InputImageURLs, strings.TrimSpace(item.String()))
+			}
+			req.APIMartNativeInput = true
+		}
+	}
 	if req.IsEdits() {
 		images := gjson.GetBytes(body, "images")
 		if images.Exists() {
@@ -334,16 +355,28 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 			continue
 		}
 
-		data, err := io.ReadAll(io.LimitReader(part, openAIImageMaxUploadPartSize))
+		fileName := strings.TrimSpace(part.FileName())
+		isImage := name == "image" || strings.HasPrefix(name, "image[")
+		limit := openAIImageMaxUploadPartSize
+		if fileName != "" {
+			switch {
+			case isImage:
+				limit = apimartSeedreamReferenceMaxBytes + 1
+			case name == "markup" || name == "markup_url":
+				limit = apimartMarkupMaxBytes + 1
+			case name == "mask":
+				limit++
+			}
+		}
+		data, err := io.ReadAll(io.LimitReader(part, int64(limit)))
 		_ = part.Close()
 		if err != nil {
 			return fmt.Errorf("read multipart field %s: %w", name, err)
 		}
 
-		fileName := strings.TrimSpace(part.FileName())
 		if fileName != "" {
 			partContentType := strings.TrimSpace(part.Header.Get("Content-Type"))
-			if name == "mask" && len(data) > 0 {
+			if name == "mask" {
 				req.HasMask = true
 				width, height := parseOpenAIImageDimensions(part.Header)
 				maskUpload := OpenAIImagesUpload{
@@ -356,7 +389,10 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 				}
 				req.MaskUpload = &maskUpload
 			}
-			if name == "image" || strings.HasPrefix(name, "image[") {
+			if name == "markup" || name == "markup_url" {
+				req.MarkupUpload = &OpenAIImagesUpload{FieldName: name, FileName: fileName, ContentType: partContentType, Data: data}
+			}
+			if isImage {
 				width, height := parseOpenAIImageDimensions(part.Header)
 				req.Uploads = append(req.Uploads, OpenAIImagesUpload{
 					FieldName:   name,

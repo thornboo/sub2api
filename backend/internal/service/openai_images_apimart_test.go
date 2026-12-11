@@ -1,9 +1,11 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -124,9 +126,19 @@ func TestAPIMartProviderSubmitsOnceAndPollsTerminalResult(t *testing.T) {
 	require.True(t, HasEnterpriseMemberExternalTaskCommitted(c))
 	require.False(t, IsEnterpriseMemberBudgetOutcomeAmbiguous(c))
 	require.Equal(t, apimartProviderTestTask, result.ID)
-	require.Equal(t, "https://cdn.example.com/image.png?sig=test", result.URL)
+	require.Equal(t, []string{"https://cdn.example.com/image.png?sig=test"}, result.URLs)
 	require.EqualValues(t, 1760000000, result.Created)
 	require.JSONEq(t, apimartProviderTestUsage, string(result.Usage))
+}
+
+func TestAPIMartProviderAcceptsSingleTaskObjectAndStatusAlias(t *testing.T) {
+	result, _, err := runAPIMartProviderTest(t, t.Context(), []apimartProviderStep{
+		{method: http.MethodPost, status: http.StatusOK, body: `{"code":200,"data":{"task_id":"task-test_01"}}`},
+		{method: http.MethodGet, status: http.StatusOK, body: `{"code":200,"data":{"status":"RUNNING"}}`},
+		{method: http.MethodGet, status: http.StatusOK, body: strings.Replace(apimartProviderTestImage, `"completed"`, `"SUCCESS"`, 1)},
+	}, nil)
+	require.NoError(t, err)
+	require.Len(t, result.URLs, 1)
 }
 
 func TestAPIMartProviderWaitsForInitiallyMissingTask(t *testing.T) {
@@ -268,7 +280,7 @@ func TestAPIMartProviderBuildsModelSpecificRequests(t *testing.T) {
 		{apimartMAIModel, `{"prompt":"A lake","resolution":"4k"}`, "resolution"},
 		{apimartMAIModel, `{"prompt":"A lake","quality":"high"}`, "quality"},
 		{apimartSunburstModel, `{"prompt":"A lake","stream":true}`, "stream"},
-		{apimartSunburstModel, `{"prompt":"A lake","n":2}`, "n"},
+		{apimartSunburstModel, `{"prompt":"A lake","n":5}`, "n"},
 		{apimartSunburstModel, `{"prompt":"A lake","image_urls":["http://example.com/ref.png"]}`, "image_urls"},
 		{apimartSunburstModel, `{"prompt":"A lake","response_format":"b64_json"}`, "response_format"},
 		{apimartSunburstModel, `{"prompt":"A lake","prompt":"conflict"}`, ""},
@@ -297,12 +309,19 @@ func TestAPIMartProviderBuildsModelSpecificRequests(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `{"model":"mai-image-2.7","prompt":"Make the bicycle blue","n":1,"image_urls":["https://cdn.example.com/bicycle.png","https://cdn.example.com/dog.png"]}`, string(payload))
 
-	upload := OpenAIImagesUpload{ContentType: "image/png", Data: []byte("png-bytes")}
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	require.NoError(t, writer.WriteField("prompt", "Make the bicycle blue"))
+	file, err := writer.CreateFormFile("image", "bicycle.png")
+	require.NoError(t, err)
+	_, err = file.Write([]byte("\x89PNG\r\n\x1a\n"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
 	multipartEdit := &OpenAIImagesRequest{
-		Endpoint: openAIImagesEditsEndpoint, Multipart: true, ContentType: "multipart/form-data; boundary=unused",
-		Prompt: "Make the bicycle blue", N: 1, Uploads: []OpenAIImagesUpload{upload},
+		Endpoint: openAIImagesEditsEndpoint, Multipart: true, ContentType: writer.FormDataContentType(), N: 1,
 	}
-	payload, err = buildAPIMartImageRequest(nil, multipartEdit, apimartSunburstModel)
+	require.NoError(t, parseOpenAIImagesMultipartRequest(form.Bytes(), multipartEdit.ContentType, multipartEdit))
+	payload, err = buildAPIMartImageRequest(form.Bytes(), multipartEdit, apimartSunburstModel)
 	require.NoError(t, err)
 	require.Contains(t, string(payload), `"image_urls":["data:image/png;base64,`)
 

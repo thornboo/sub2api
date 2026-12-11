@@ -362,7 +362,9 @@ func (s *OpenAIGatewayService) recordUsage(ctx context.Context, input *OpenAIRec
 	if err != nil {
 		return err
 	}
-	if !isGrokVideoUsageResult(result, nil) {
+	if apimart != nil && apimart.seedreamQuote != nil {
+		result.ImageSize = apimart.seedreamQuote.tier
+	} else if !isGrokVideoUsageResult(result, nil) {
 		ApplyOpenAIImageBillingResolution(result)
 	}
 	logServiceTierBillingDowngrade("service.openai_gateway", account, result.RequestID, ApplyOpenAIServiceTierBillingResolution(billingAccount, result))

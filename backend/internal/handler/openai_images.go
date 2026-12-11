@@ -156,7 +156,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	}
 
 	sessionHash := h.gatewayService.GenerateExplicitSessionHash(c, body)
-	requiresAPIMart := service.RequiresAPIMartImagesAccount(parsed.Model) ||
+	requiresAPIMart := parsed.APIMartNativeInput || service.RequiresAPIMartImagesAccount(parsed.Model) ||
 		service.RequiresAPIMartImagesAccount(channelMapping.MappedModel)
 	apimartRouting := h.gatewayService.PlanAPIMartImagesRouting(requestCtx, apiKey.GroupID, parsed.Model, routingModel, channelMapping.MappedModel, requiresAPIMart)
 
@@ -248,7 +248,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		}
 		// Recheck accounts returned from newer or stale scheduler snapshots.
 		// Eligibility changes before dispatch do not count as failed attempts.
-		if accountBlock != nil || requiresAPIMart && !service.RequiresAPIMartImagesAccount(apimartModel) ||
+		if accountBlock != nil || requiresAPIMart && apimartModel == "" ||
 			apimartModel != "" && (!apimartRouting.MayRoute || c.Writer.Written()) {
 			if selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
