@@ -24,6 +24,8 @@ import (
 const openAIImagesAPIMartTestURL = "https://cdn.example.com/landscape.png?signature=test"
 const openAIImagesAPIMartTestSunburst = "gpt-image-2.6-sunburst"
 const openAIImagesAPIMartTestMAI = "mai-image-2.7"
+const openAIImagesAPIMartTestSeedream = "seedream-5-5"
+const openAIImagesAPIMartTestNano = "gemini-nano-banana-3"
 const openAIImagesAPIMartTestAccountID = 123
 const openAIImagesAPIMartTestTaskID = "task-unified-image-handler-1"
 
@@ -177,6 +179,7 @@ type openAIImagesAPIMartUpstream struct {
 	service.HTTPUpstream
 	model          string
 	usage          string
+	creditsCost    string
 	beforeResponse func()
 	methods        []string
 }
@@ -205,6 +208,9 @@ func (u *openAIImagesAPIMartUpstream) Do(req *http.Request, _ string, _ int64, _
 		usage := ""
 		if u.usage != "" {
 			usage = `"usage":` + u.usage + ","
+		}
+		if u.creditsCost != "" {
+			usage += `"credits_cost":` + u.creditsCost + ","
 		}
 		response = fmt.Sprintf(`{"code":200,"data":{"id":%q,"status":"completed","created":1760000000,
 			%s"result":{"images":[{"url":[%q]}]}}}`, openAIImagesAPIMartTestTaskID, usage, openAIImagesAPIMartTestURL)
@@ -273,9 +279,22 @@ func newOpenAIImagesAPIMartTestHandlerWithAccounts(t *testing.T, upstream servic
 	billingCache := service.NewBillingCacheService(nil, userRepo, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCache.Stop)
 	billing := service.NewBillingService(cfg, nil)
-	input, imageInput, imageOutput, cacheRead := 5e-6, 8e-6, 30e-6, 1.25e-6
+	input, imageInput, output, imageOutput, cacheRead := 5e-6, 8e-6, 0.0, 30e-6, 1.25e-6
+	var intervals []service.PricingInterval
 	if model == openAIImagesAPIMartTestMAI {
 		imageOutput = 34e-6
+	}
+	if model == openAIImagesAPIMartTestNano {
+		input, imageInput, output = 1.5e-6, 1.5e-6, 7.5e-6
+	}
+	if model == openAIImagesAPIMartTestSeedream {
+		low, middle, high, reference := 0.020, 0.035, 0.079, 0.008
+		intervals = []service.PricingInterval{
+			{TierLabel: "1K", PerRequestPrice: &low},
+			{TierLabel: "2K", PerRequestPrice: &middle},
+			{TierLabel: "4K", PerRequestPrice: &high},
+			{TierLabel: "reference", PerRequestPrice: &reference},
+		}
 	}
 	channel := service.NewChannelService(&openAIWSUsageHandlerChannelRepoStub{
 		channels: []service.Channel{{
@@ -283,6 +302,7 @@ func newOpenAIImagesAPIMartTestHandlerWithAccounts(t *testing.T, upstream servic
 			ModelPricing: []service.ChannelModelPricing{{
 				Platform: service.PlatformOpenAI, Models: []string{model}, BillingMode: mode,
 				InputPrice: &input, ImageInputPrice: &imageInput, ImageOutputPrice: &imageOutput, CacheReadPrice: &cacheRead,
+				OutputPrice: &output, Intervals: intervals,
 			}},
 			BillingModelSource: service.BillingModelSourceRequested,
 		}},
@@ -304,6 +324,69 @@ func newOpenAIImagesAPIMartTestHandlerWithAccounts(t *testing.T, upstream servic
 		Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, RateMultiplier: 6.72, AllowImageGeneration: true},
 	}
 	return handler, apiKey
+}
+
+func TestOpenAIGatewayHandlerAPIMartNewModelsSettleBeforeReturningImage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const nanoUsage = `{"input_tokens":12,"output_tokens":1500,"total_tokens":1512,"input_tokens_details":{"text_tokens":12,"image_tokens":0},"output_tokens_details":{"text_tokens":500,"image_tokens":1000,"reasoning_tokens":450}}`
+	for _, test := range []struct {
+		name        string
+		model       string
+		mode        service.BillingMode
+		payload     string
+		usage       string
+		credits     string
+		wantCost    float64
+		wantFailure bool
+	}{
+		{name: "Seedream reference charged as image input", model: openAIImagesAPIMartTestSeedream, mode: service.BillingModeImage,
+			payload: `,"size":"1.5K","image_urls":["https://example.com/reference.png"]`, credits: "0.224", wantCost: 0.18816},
+		{name: "Seedream mismatch never releases image", model: openAIImagesAPIMartTestSeedream, mode: service.BillingModeImage,
+			payload: `,"size":"1K"`, credits: "0.28", wantFailure: true},
+		{name: "Nano includes text output", model: openAIImagesAPIMartTestNano, mode: service.BillingModeToken,
+			usage: nanoUsage, wantCost: (12*1.5e-6 + 500*7.5e-6 + 1000*30e-6) * 6.72},
+		{name: "Nano credits alone never releases image", model: openAIImagesAPIMartTestNano, mode: service.BillingModeToken,
+			credits: "0.24", wantFailure: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(
+				fmt.Sprintf(`{"model":%q,"prompt":"a mountain landscape"%s}`, test.model, test.payload),
+			))
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = request
+			upstream := &openAIImagesAPIMartUpstream{model: test.model, usage: test.usage, creditsCost: test.credits}
+			billing := &openAIImagesAPIMartBillingRepo{beforeCommit: func() {
+				require.False(t, c.Writer.Written(), "the image must remain withheld until settlement")
+			}}
+			handler, key := newOpenAIImagesAPIMartTestHandler(t, upstream, billing, test.mode, test.model, true)
+			key.Group.ImageRateIndependent = true
+			key.Group.ImageRateMultiplier = 2.5
+			c.Set(string(middleware2.ContextKeyAPIKey), key)
+			c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: key.User.ID})
+
+			handler.Images(c)
+
+			require.Equal(t, []string{http.MethodPost, http.MethodGet}, upstream.methods)
+			response := gjson.ParseBytes(recorder.Body.Bytes())
+			if test.wantFailure {
+				require.Equal(t, http.StatusBadGateway, recorder.Code)
+				require.Equal(t, "apimart_usage_unavailable", response.Get("error.code").String())
+				require.False(t, response.Get("data").Exists())
+				require.Empty(t, billing.commands)
+				return
+			}
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			require.Equal(t, openAIImagesAPIMartTestURL, response.Get("data.0.url").String())
+			require.Len(t, billing.commands, 1)
+			command := billing.commands[0]
+			require.True(t, command.RequireAtomicUsageLog)
+			require.Equal(t, string(test.mode), *command.UsageLog.BillingMode)
+			require.InDelta(t, 6.72, command.UsageLog.RateMultiplier, 1e-10)
+			require.InDelta(t, test.wantCost, command.BalanceCost, 1e-10)
+		})
+	}
 }
 
 func TestOpenAIGatewayHandlerAPIMartMixedSunburstFailoverDoesNotCommitEarly(t *testing.T) {

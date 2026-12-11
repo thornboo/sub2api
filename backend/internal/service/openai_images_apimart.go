@@ -32,6 +32,8 @@ const (
 	apimartImageHost         = "api.apimart.ai"
 	apimartSunburstModel     = "gpt-image-2.6-sunburst"
 	apimartMAIModel          = "mai-image-2.7"
+	apimartSeedreamModel     = "seedream-5-5"
+	apimartNanoBananaModel   = "gemini-nano-banana-3"
 	apimartImageTaskTimeout  = 4 * time.Minute
 	apimartImageCallTimeout  = 30 * time.Second
 	apimartImagePollInterval = 3 * time.Second
@@ -43,17 +45,18 @@ const (
 var apimartImageTaskID = regexp.MustCompile("^task[_-][A-Za-z0-9_-]{1,128}$")
 
 type APIMartImageCompletion struct {
-	Result  *OpenAIForwardResult
-	Body    []byte
-	taskID  string
-	pricing *ResolvedPricing
+	Result        *OpenAIForwardResult
+	Body          []byte
+	taskID        string
+	pricing       *ResolvedPricing
+	seedreamQuote *apimartSeedreamQuote
 }
 
 func isAPIMartImageModel(model string) bool {
-	return model == apimartSunburstModel || model == apimartMAIModel
+	return model == apimartSunburstModel || RequiresAPIMartImagesAccount(model)
 }
 
-// APIMartImagesModel identifies the two image models on the APIMart account.
+// APIMartImagesModel identifies supported image models on the APIMart account.
 // A malformed base on the official hostname is still routed to the adapter so
 // ForwardAPIMartImages can reject it before attaching credentials.
 func APIMartImagesModel(account *Account, requestedModel, channelMappedModel string) string {
@@ -165,12 +168,25 @@ func (s *OpenAIGatewayService) ForwardAPIMartImages(
 		MarkEnterpriseMemberBudgetDefinitiveFailureWithReason(c, "apimart_invalid_request")
 		return nil, err
 	}
+	quotedPayload := gjson.ParseBytes(payload)
+	references := len(quotedPayload.Get("image_urls").Array())
 	pricing, err := s.preflightAPIMartImagePricing(ctx, apiKey, upstreamModel)
 	if err != nil {
-		return nil, apimartImageError(c, http.StatusServiceUnavailable, "apimart_channel_pricing_required", "APIMart images require complete channel Token pricing", "", false)
+		return nil, apimartImageError(c, http.StatusServiceUnavailable, "apimart_channel_pricing_required", "APIMart images require complete channel pricing", "", false)
 	}
-	hasReferences := gjson.GetBytes(payload, "image_urls").Exists()
-	if hasReferences && (pricing.channelPricing == nil || !validAPIMartPrice(pricing.channelPricing.ImageInputPrice)) {
+	var seedreamQuote *apimartSeedreamQuote
+	if upstreamModel == apimartSeedreamModel {
+		tier, tierErr := apimartSeedreamBillingTier(apimartImagePayload{
+			Size: quotedPayload.Get("size").String(), Resolution: quotedPayload.Get("resolution").String(),
+		})
+		if tierErr != nil {
+			return nil, tierErr
+		}
+		seedreamQuote, err = s.quoteAPIMartSeedream(pricing, tier, references)
+		if err != nil {
+			return nil, apimartImageError(c, http.StatusServiceUnavailable, "apimart_channel_pricing_required", "Seedream requires explicit image tier and reference image pricing", "", false)
+		}
+	} else if references > 0 && (pricing.channelPricing == nil || !validAPIMartPrice(pricing.channelPricing.ImageInputPrice)) {
 		return nil, apimartImageError(c, http.StatusServiceUnavailable, "apimart_channel_pricing_required", "APIMart image edits require an image input Token price", "", false)
 	}
 	token, _, err := s.GetAccessToken(ctx, account)
@@ -201,9 +217,20 @@ func (s *OpenAIGatewayService) ForwardAPIMartImages(
 	if err != nil {
 		return nil, err
 	}
-	usage, err := parseAPIMartImageUsage(task.Usage, hasReferences)
-	if err != nil {
-		return nil, apimartImageError(c, http.StatusBadGateway, "apimart_usage_unavailable", "APIMart did not report verifiable Token usage for the image", task.ID, true)
+	var usage OpenAIUsage
+	var publicUsage map[string]any
+	imageSize := parsed.SizeTier
+	if seedreamQuote != nil {
+		imageSize = seedreamQuote.tier
+		if !seedreamQuote.matchesCredits(task.CreditsCost) {
+			return nil, apimartImageError(c, http.StatusBadGateway, "apimart_usage_unavailable", "APIMart did not report a Seedream charge that matches the quoted image and reference prices", task.ID, true)
+		}
+	} else {
+		usage, err = parseAPIMartImageUsageForModel(task.Usage, references > 0, upstreamModel)
+		if err != nil {
+			return nil, apimartImageError(c, http.StatusBadGateway, "apimart_usage_unavailable", "APIMart did not report verifiable Token usage for the image", task.ID, true)
+		}
+		publicUsage = apimartPublicImageUsage(usage)
 	}
 	if task.Created <= 0 {
 		task.Created = started.Unix()
@@ -213,8 +240,8 @@ func (s *OpenAIGatewayService) ForwardAPIMartImages(
 		Data    [1]struct {
 			URL string `json:"url"`
 		} `json:"data"`
-		Usage map[string]any `json:"usage"`
-	}{Created: task.Created, Usage: apimartPublicImageUsage(usage)}
+		Usage map[string]any `json:"usage,omitempty"`
+	}{Created: task.Created, Usage: publicUsage}
 	response.Data[0].URL = task.URL
 	responseBody, err := json.Marshal(response)
 	if err != nil {
@@ -234,10 +261,10 @@ func (s *OpenAIGatewayService) ForwardAPIMartImages(
 			Usage:            usage,
 			Duration:         time.Since(started),
 			ImageCount:       1,
-			ImageSize:        parsed.SizeTier,
+			ImageSize:        imageSize,
 			ImageInputSize:   parsed.Size,
 		},
-		Body: responseBody, taskID: task.ID, pricing: pricing,
+		Body: responseBody, taskID: task.ID, pricing: pricing, seedreamQuote: seedreamQuote,
 	}, nil
 }
 
@@ -353,8 +380,13 @@ func buildAPIMartImageEditRequest(body []byte, parsed *OpenAIImagesRequest, mode
 		}
 	}
 	limit := apimartSunburstMaxImages
-	if model == apimartMAIModel {
+	switch model {
+	case apimartMAIModel:
 		limit = apimartMAIMaxImages
+	case apimartSeedreamModel:
+		limit = 10
+	case apimartNanoBananaModel:
+		limit = 14
 	}
 	if len(images) == 0 {
 		return nil, invalidAPIMartImageRequest("image_urls", "APIMart image edits require a reference image")
@@ -448,6 +480,15 @@ func finalizeAPIMartImagePayload(request apimartImageJSONRequest, parsed *OpenAI
 	payload.Quality = strings.ToLower(strings.TrimSpace(payload.Quality))
 	payload.MaskURL = strings.TrimSpace(payload.MaskURL)
 	maxPrompt := 32_000
+	if model == apimartSeedreamModel || model == apimartNanoBananaModel {
+		if strings.TrimSpace(payload.Prompt) == "" || utf8.RuneCountInString(payload.Prompt) > maxPrompt {
+			return nil, invalidAPIMartImageRequest("prompt", fmt.Sprintf("APIMart prompt must contain 1–%d characters", maxPrompt))
+		}
+		if err := normalizeAPIMartNewImagePayload(&payload); err != nil {
+			return nil, err
+		}
+		return json.Marshal(payload)
+	}
 	if model == apimartMAIModel {
 		maxPrompt = 20_000
 		if payload.Resolution != "" && payload.Resolution != "1k" && payload.Resolution != "2k" {
@@ -640,10 +681,11 @@ func parseAPIMartSizePair(size, separator string) (int, int, bool) {
 }
 
 type apimartImageTaskResult struct {
-	ID      string
-	URL     string
-	Usage   json.RawMessage
-	Created int64
+	ID          string
+	URL         string
+	Usage       json.RawMessage
+	CreditsCost json.RawMessage
+	Created     int64
 }
 
 type apimartImageTaskEnvelope struct {
@@ -780,11 +822,12 @@ func parseAPIMartImageTask(c *gin.Context, id string, raw json.RawMessage) (apim
 		return empty, false, invalidAPIMartImageTask(c, id)
 	}
 	var task struct {
-		ID      json.RawMessage `json:"id"`
-		Status  string          `json:"status"`
-		Created json.RawMessage `json:"created"`
-		Usage   json.RawMessage `json:"usage"`
-		Result  struct {
+		ID          json.RawMessage `json:"id"`
+		Status      string          `json:"status"`
+		Created     json.RawMessage `json:"created"`
+		Usage       json.RawMessage `json:"usage"`
+		CreditsCost json.RawMessage `json:"credits_cost"`
+		Result      struct {
 			Images []struct {
 				URLs []string `json:"url"`
 			} `json:"images"`
@@ -820,7 +863,7 @@ func parseAPIMartImageTask(c *gin.Context, id string, raw json.RawMessage) (apim
 		}
 		var created int64
 		_ = json.Unmarshal(task.Created, &created)
-		return apimartImageTaskResult{ID: id, URL: imageURL, Usage: task.Usage, Created: created}, false, nil
+		return apimartImageTaskResult{ID: id, URL: imageURL, Usage: task.Usage, CreditsCost: task.CreditsCost, Created: created}, false, nil
 	default:
 		return empty, false, invalidAPIMartImageTask(c, id)
 	}
@@ -870,6 +913,10 @@ func apimartImageRetryAfter(header string) time.Duration {
 // The customer is charged from the observed split. Costs and Credits do not
 // identify the token categories, even if paired with a finished image.
 func parseAPIMartImageUsage(raw []byte, hasReferenceImages bool) (OpenAIUsage, error) {
+	return parseAPIMartImageUsageForModel(raw, hasReferenceImages, "")
+}
+
+func parseAPIMartImageUsageForModel(raw []byte, hasReferenceImages bool, model string) (OpenAIUsage, error) {
 	value := gjson.ParseBytes(raw)
 	input := value.Get("input_tokens_details")
 	output := value.Get("output_tokens_details")
@@ -887,11 +934,24 @@ func parseAPIMartImageUsage(raw []byte, hasReferenceImages bool) (OpenAIUsage, e
 	}
 	outputTokens, outputOK := apimartUsageCount(value.Get("output_tokens"))
 	imageOutput, imageOutputOK := apimartUsageCount(output.Get("image_tokens"))
-	if !outputOK || !imageOutputOK || imageOutput == 0 || imageOutput != outputTokens {
+	if !outputOK || !imageOutputOK || imageOutput == 0 || imageOutput > outputTokens {
 		return OpenAIUsage{}, errors.New("invalid APIMart image output Token split")
 	}
-	if text := output.Get("text_tokens"); text.Exists() {
-		if count, ok := apimartUsageCount(text); !ok || count != 0 {
+	text := output.Get("text_tokens")
+	if model == apimartNanoBananaModel {
+		if count, ok := apimartUsageCount(text); text.Exists() && (!ok || count != outputTokens-imageOutput) {
+			return OpenAIUsage{}, errors.New("inconsistent APIMart image output Token split")
+		}
+		if reasoning := output.Get("reasoning_tokens"); reasoning.Exists() {
+			if count, ok := apimartUsageCount(reasoning); !ok || count > outputTokens-imageOutput {
+				return OpenAIUsage{}, errors.New("inconsistent APIMart reasoning Token count")
+			}
+		}
+	} else {
+		if imageOutput != outputTokens {
+			return OpenAIUsage{}, errors.New("invalid APIMart image output Token split")
+		}
+		if count, ok := apimartUsageCount(text); text.Exists() && (!ok || count != 0) {
 			return OpenAIUsage{}, errors.New("inconsistent APIMart image output Token split")
 		}
 	}

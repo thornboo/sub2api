@@ -219,10 +219,18 @@ func (s *OpenAIGatewayService) preflightAPIMartImagePricing(ctx context.Context,
 		return nil, errors.New("APIMart image billing is unavailable")
 	}
 	pricing := s.resolveOpenAIChannelPricing(ctx, upstreamModel, apiKey)
+	if upstreamModel == apimartSeedreamModel {
+		if pricing == nil || pricing.Source != PricingSourceChannel || pricing.Mode != BillingModeImage ||
+			pricing.TimePricing != nil && pricing.TimePricing.IsActive() {
+			return nil, errors.New("Seedream requires channel image prices by resolution")
+		}
+		return pricing, nil
+	}
 	if pricing == nil || pricing.Source != PricingSourceChannel || pricing.Mode != BillingModeToken ||
 		pricing.BasePricing == nil || pricing.channelPricing == nil ||
 		len(pricing.Intervals) != 0 || pricing.TimePricing != nil && pricing.TimePricing.IsActive() ||
-		!validAPIMartPrice(pricing.channelPricing.InputPrice) || !validAPIMartPrice(pricing.channelPricing.ImageOutputPrice) {
+		!validAPIMartPrice(pricing.channelPricing.InputPrice) || !validAPIMartPrice(pricing.channelPricing.ImageOutputPrice) ||
+		upstreamModel == apimartNanoBananaModel && !validAPIMartPrice(pricing.channelPricing.OutputPrice) {
 		return nil, errors.New("APIMart requires flat channel Token prices")
 	}
 	// This quote uses flat model prices and the configured group rate.
@@ -245,7 +253,8 @@ func (s *OpenAIGatewayService) calculateAPIMartImageCost(
 	group := apiKey.Group
 	card := pricing.channelPricing
 	if tokens.InputTokens < tokens.ImageInputTokens || tokens.ImageOutputTokens <= 0 ||
-		tokens.OutputTokens != tokens.ImageOutputTokens || tokens.CacheCreationTokens != 0 ||
+		tokens.OutputTokens < tokens.ImageOutputTokens || tokens.CacheCreationTokens != 0 ||
+		tokens.OutputTokens > tokens.ImageOutputTokens && (model != apimartNanoBananaModel || !validAPIMartPrice(card.OutputPrice)) ||
 		tokens.ImageInputTokens > 0 && !validAPIMartPrice(card.ImageInputPrice) ||
 		tokens.CacheReadTokens > 0 && !validAPIMartPrice(card.CacheReadPrice) {
 		return nil, errors.New("APIMart image usage cannot be billed with this Token price")
@@ -262,6 +271,73 @@ func (s *OpenAIGatewayService) calculateAPIMartImageCost(
 		return nil, errors.New("APIMart image did not produce a valid Token charge")
 	}
 	return cost, nil
+}
+
+type apimartSeedreamQuote struct {
+	tier           string
+	outputPrice    float64
+	referencePrice float64
+	references     int
+	goldCredits    float64
+}
+
+func (s *OpenAIGatewayService) quoteAPIMartSeedream(pricing *ResolvedPricing, tier string, references int) (*apimartSeedreamQuote, error) {
+	outputPrice := s.resolver.GetRequestTierPrice(pricing, tier)
+	referencePrice := s.resolver.GetRequestTierPrice(pricing, "reference")
+	if !validAPIMartRate(outputPrice) || references < 0 || references > 10 ||
+		references > 0 && !validAPIMartRate(referencePrice) {
+		return nil, errors.New("Seedream image or reference price is missing")
+	}
+	// APIMart's published Gold charges in Credits. Check the receipt against
+	// the selected tier and every reference, independently of customer prices.
+	var goldImageCredits float64
+	switch tier {
+	case "1K":
+		goldImageCredits = 0.16
+	case "2K":
+		goldImageCredits = 0.28
+	case "4K":
+		goldImageCredits = 0.632
+	default:
+		return nil, errors.New("Seedream image tier is invalid")
+	}
+	return &apimartSeedreamQuote{
+		tier: tier, outputPrice: outputPrice, referencePrice: referencePrice, references: references,
+		goldCredits: goldImageCredits + float64(references)*0.064,
+	}, nil
+}
+
+func (quote *apimartSeedreamQuote) matchesCredits(raw []byte) bool {
+	credits, err := strconv.ParseFloat(string(raw), 64)
+	if err != nil || !validAPIMartRate(credits) {
+		return false
+	}
+	// Platinum and Diamond cost 95% and 90% of Gold for every Seedream item.
+	for _, multiplier := range []float64{1, 0.95, 0.90} {
+		if math.Abs(credits-quote.goldCredits*multiplier) < 0.000_000_1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (quote *apimartSeedreamQuote) cost(rate float64) (*CostBreakdown, error) {
+	if quote == nil || !validAPIMartRate(rate) {
+		return nil, errors.New("Seedream settlement lacks a valid quote")
+	}
+	referenceCost := 0.0
+	if quote.references > 0 {
+		referenceCost = quote.referencePrice * float64(quote.references)
+	}
+	total := quote.outputPrice + referenceCost
+	actual := total * rate
+	if !validAPIMartRate(actual) || QuantizeUsageBillingAmount(actual) <= 0 {
+		return nil, errors.New("Seedream image did not produce a valid charge")
+	}
+	return &CostBreakdown{
+		ImageInputCost: referenceCost, ImageOutputCost: quote.outputPrice,
+		TotalCost: total, ActualCost: actual, BillingMode: string(BillingModeImage),
+	}, nil
 }
 
 func (s *OpenAIGatewayService) recordUsage(ctx context.Context, input *OpenAIRecordUsageInput, apimart *APIMartImageCompletion) error {
@@ -352,7 +428,9 @@ func (s *OpenAIGatewayService) recordUsage(ctx context.Context, input *OpenAIRec
 		serviceTier = strings.TrimSpace(*result.ServiceTier)
 	}
 	longContextBillingGate := openAILongContextBillingGate(billingAccount)
-	if apimart != nil {
+	if apimart != nil && billingModel == apimartSeedreamModel {
+		cost, err = apimart.seedreamQuote.cost(apiKey.Group.RateMultiplier)
+	} else if apimart != nil {
 		cost, err = s.calculateAPIMartImageCost(ctx, apiKey, billingModel, apimart.pricing, tokens, pricingAt)
 	} else {
 		cost, err = s.calculateOpenAIRecordUsageCost(
@@ -572,7 +650,9 @@ func (s *OpenAIGatewayService) recordUsage(ctx context.Context, input *OpenAIRec
 		usageLog.ActualCost = cost.ActualCost
 		usageLog.LongContextBillingApplied = cost.LongContextBillingApplied
 	}
-	if isVideoUsage && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
+	if apimart != nil && apimart.seedreamQuote != nil {
+		usageLog.RateMultiplier = apiKey.Group.RateMultiplier
+	} else if isVideoUsage && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
 		usageLog.RateMultiplier = videoMultiplier
 	} else if result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
 		usageLog.RateMultiplier = imageMultiplier
@@ -662,7 +742,10 @@ func (s *OpenAIGatewayService) recordUsage(ctx context.Context, input *OpenAIRec
 	}
 
 	payloadFingerprint := resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash)
-	if apimart != nil {
+	if apimart != nil && apimart.seedreamQuote != nil {
+		payloadFingerprint = HashUsageRequestPayload([]byte(fmt.Sprintf("%s|%s|%s|%d", payloadFingerprint,
+			apimart.taskID, apimart.seedreamQuote.tier, apimart.seedreamQuote.references)))
+	} else if apimart != nil {
 		// The enterprise receipt keeps its admission identity. Bind the task
 		// and modality counts to the fingerprint so it cannot settle a new job.
 		payloadFingerprint = HashUsageRequestPayload([]byte(fmt.Sprintf("%s|%s|%d|%d", payloadFingerprint,

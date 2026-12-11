@@ -119,7 +119,7 @@ func TestUsageBillingRepositoryAPIMartCommittedResultRequiresMatchingChargedTask
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	repo := &usageBillingRepository{db: db}
-	const query = `SELECT EXISTS \( SELECT 1 FROM usage_logs WHERE api_key_id = \$1 AND request_id = \$2 AND upstream_request_id = \$3 AND actual_cost > 0 AND image_output_tokens > 0 \)`
+	const query = `SELECT EXISTS \( SELECT 1 FROM usage_logs WHERE api_key_id = \$1 AND request_id = \$2 AND upstream_request_id = \$3 AND actual_cost > 0 AND \(image_output_tokens > 0 OR \( upstream_model = 'seedream-5-5' AND billing_mode = 'image' AND image_count > 0 \)\) \)`
 	for _, test := range []struct {
 		taskID    string
 		committed bool

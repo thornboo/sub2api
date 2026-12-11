@@ -457,10 +457,11 @@ func applyOpenAIImagesDefaults(req *OpenAIImagesRequest) {
 	req.Model = "gpt-image-2"
 }
 
-// RequiresAPIMartImagesAccount restricts the Images-only MAI model to its
-// supported upstream. Do not broaden the shared GPT/Responses predicate.
+// RequiresAPIMartImagesAccount restricts the APIMart-only image models to
+// their supported upstream, independently of native GPT Images requests.
 func RequiresAPIMartImagesAccount(model string) bool {
-	return strings.EqualFold(strings.TrimSpace(model), "mai-image-2.7")
+	model = strings.ToLower(strings.TrimSpace(model))
+	return model == apimartMAIModel || model == apimartSeedreamModel || model == apimartNanoBananaModel
 }
 
 func isOpenAIImageGenerationModel(model string) bool {
