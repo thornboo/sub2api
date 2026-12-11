@@ -46,33 +46,42 @@ const (
 )
 
 type apimartStillContractCase struct {
-	name          string
-	model         string
-	wireMode      apimartStillWireMode
-	nativeImages  bool
-	client        map[string]any
-	provider      map[string]any
-	absent        []string
-	format        string
-	transparent   bool
-	requestCount  int
-	returnedCount int
-	imageInput    int
-	maskPNGSize   int
-	uploadMarkup  bool
-	seedCredits   string
-	seedTier      string
-	seedPrice     float64
-	wantStatus    int
-	wantParam     string
-	wantError     string
+	name           string
+	model          string
+	wireMode       apimartStillWireMode
+	nativeImages   bool
+	client         map[string]any
+	provider       map[string]any
+	absent         []string
+	format         string
+	transparent    bool
+	requestCount   int
+	returnedCount  int
+	imageInput     int
+	imageOutput    int
+	maskPNGSize    int
+	uploadMarkup   bool
+	seedCredits    string
+	seedTier       string
+	seedPrice      float64
+	fixtureSize    int
+	wantSize       string
+	wantInputSize  string
+	wantOutputSize string
+	wantSizeSource string
+	receiptWidth   int
+	receiptHeight  int
+	wantStatus     int
+	wantParam      string
+	wantError      string
 }
 
 func TestAPIMartStillImageHTTPContract(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tests := []apimartStillContractCase{
 		{
-			name: "sunburst JSON generation sends JPEG compression and moderation", model: openAIImagesAPIMartTestSunburst, format: "jpeg",
+			name: "sunburst JSON generation sends JPEG compression and moderation", model: openAIImagesAPIMartTestSunburst, format: "jpeg", wantSize: "2K",
+			wantSizeSource: service.ImageSizeSourceInput,
 			client: map[string]any{"output_format": "jpeg", "output_compression": 82, "size": "16:9", "resolution": "2k",
 				"quality": "high", "moderation": "auto", "complexity": "medium"},
 			provider: map[string]any{"output_format": "jpeg", "output_compression": 82, "size": "16:9", "resolution": "2k",
@@ -80,41 +89,53 @@ func TestAPIMartStillImageHTTPContract(t *testing.T) {
 		},
 		{
 			name: "sunburst JSON edit sends transparent WebP and mask", model: openAIImagesAPIMartTestSunburst,
-			wireMode: apimartStillJSONEdit, format: "webp", transparent: true,
+			wireMode: apimartStillJSONEdit, format: "webp", transparent: true, wantSize: "1K", wantSizeSource: service.ImageSizeSourceDefault,
 			client:   map[string]any{"output_format": "webp", "background": "transparent", "mask": map[string]any{"image_url": apimartStillMaskURL}},
 			provider: map[string]any{"output_format": "webp", "background": "transparent", "mask_url": apimartStillMaskURL},
 		},
 		{
 			name: "sunburst multipart edit forwards compression and markup URL", model: openAIImagesAPIMartTestSunburst,
-			wireMode: apimartStillMultipartEdit, format: "jpeg",
+			wireMode: apimartStillMultipartEdit, format: "jpeg", wantSize: "2K", wantInputSize: "1600x1200", wantSizeSource: service.ImageSizeSourceInput,
 			client:   map[string]any{"output_format": "jpg", "output_compression": 75, "markup": apimartStillMarkupURL, "size": "1600x1200", "resolution": "1k"},
 			provider: map[string]any{"output_format": "jpeg", "output_compression": 75, "markup_url": apimartStillMarkupURL, "size": "1600x1200"},
 			absent:   []string{"resolution"},
 		},
 		{
 			name: "sunburst multipart edit keeps the uploaded PNG markup separate from its reference", model: openAIImagesAPIMartTestSunburst,
-			wireMode: apimartStillMultipartEdit, format: "png", uploadMarkup: true,
+			wireMode: apimartStillMultipartEdit, format: "png", uploadMarkup: true, wantSize: "1K",
 			client: map[string]any{"output_format": "png"}, provider: map[string]any{"output_format": "png"},
 		},
 		{
-			name: "mai JSON generation sends paired dimensions and returns fixed PNG", model: openAIImagesAPIMartTestMAI, format: "png",
+			name: "sunburst records a smaller size confirmed by the task receipt", model: openAIImagesAPIMartTestSunburst,
+			format: "png", fixtureSize: 1024, receiptWidth: 1024, receiptHeight: 1024,
+			wantSize: "1K", wantOutputSize: "1024x1024", wantSizeSource: service.ImageSizeSourceOutput,
+			client: map[string]any{"resolution": "2k"}, provider: map[string]any{"resolution": "2k"},
+		},
+		{
+			name: "mai JSON generation sends paired dimensions and returns fixed PNG", model: openAIImagesAPIMartTestMAI, format: "png", wantSize: "2K", wantInputSize: "1600x1233", wantSizeSource: service.ImageSizeSourceInput,
 			client:   map[string]any{"output_format": "png", "width": 1600, "height": 1233, "size": "1:1", "resolution": "1K", "nsfw_check": true},
 			provider: map[string]any{"width": 1600, "height": 1233, "nsfw_check": true},
 			absent:   []string{"output_format", "size", "resolution"},
 		},
 		{
 			name: "mai JSON edit leaves sizing to the reference", model: openAIImagesAPIMartTestMAI,
-			wireMode: apimartStillJSONEdit, format: "png",
+			wireMode: apimartStillJSONEdit, format: "png", wantSize: "1K", fixtureSize: 1024, imageOutput: 1024, wantSizeSource: service.ImageSizeSourceOutput,
 			client:   map[string]any{"resolution": "2K", "size": "16:9", "nsfw_check": true},
 			provider: map[string]any{"nsfw_check": true},
 			absent:   []string{"size", "resolution"},
 		},
 		{
 			name: "mai multipart edit accepts an explicit PNG and forwards NSFW check", model: openAIImagesAPIMartTestMAI,
-			wireMode: apimartStillMultipartEdit, format: "png",
+			wireMode: apimartStillMultipartEdit, format: "png", wantSize: "1K", fixtureSize: 1024, imageOutput: 1024, wantSizeSource: service.ImageSizeSourceOutput,
 			client:   map[string]any{"output_format": "png", "nsfw_check": false},
 			provider: map[string]any{"nsfw_check": false},
 			absent:   []string{"output_format"},
+		},
+		{
+			name: "mai edit derives the 2K tier from output tokens when dimensions are absent", model: openAIImagesAPIMartTestMAI,
+			wireMode: apimartStillJSONEdit, format: "png", fixtureSize: 2048, imageOutput: 4096,
+			wantSize: "2K", wantSizeSource: service.ImageSizeSourceOutput,
+			client: map[string]any{"resolution": "1K"}, absent: []string{"resolution"},
 		},
 		{
 			name: "seedream JSON generation sends JPEG watermark and standard optimizer", model: openAIImagesAPIMartTestSeedream,
@@ -137,47 +158,59 @@ func TestAPIMartStillImageHTTPContract(t *testing.T) {
 			absent:   []string{"resolution"},
 		},
 		{
+			name: "seedream records actual dimensions independently of the charged tier", model: openAIImagesAPIMartTestSeedream,
+			format: "png", fixtureSize: 2048, receiptWidth: 2048, receiptHeight: 2048,
+			seedCredits: "0.16", seedTier: "1K", seedPrice: .020,
+			wantOutputSize: "2048x2048", wantSizeSource: service.ImageSizeSourceOutput,
+			client: map[string]any{"size": "2048x2048"}, provider: map[string]any{"size": "2048x2048"},
+		},
+		{
 			name: "nano JSON generation normalizes PNG MIME and preserves thinking level", model: openAIImagesAPIMartTestNano,
-			format: "png", transparent: true,
+			format: "png", transparent: true, wantSize: "2K",
 			client:   map[string]any{"mime_type": "image/png", "background": "transparent", "thinking_level": "high", "resolution": "2K"},
 			provider: map[string]any{"output_format": "png", "background": "transparent", "thinking_level": "high", "resolution": "2K"},
 			absent:   []string{"mime_type"},
 		},
 		{
-			name: "nano JSON masked edit accepts blank prompt and does not default resolution", model: openAIImagesAPIMartTestNano,
-			wireMode: apimartStillJSONEdit, format: "png",
+			name: "nano remote masked edit preserves the unknown-size fallback", model: openAIImagesAPIMartTestNano,
+			wireMode: apimartStillJSONEdit, format: "png", wantSize: "2K", wantSizeSource: service.ImageSizeSourceDefault,
 			client:   map[string]any{"prompt": "", "output_format": "png", "mask": map[string]any{"image_url": apimartStillMaskURL}},
 			provider: map[string]any{"output_format": "png", "mask_url": apimartStillMaskURL},
 			absent:   []string{"size", "resolution", "background"},
 		},
 		{
 			name: "nano ordinary JSON edit explicitly requests PNG", model: openAIImagesAPIMartTestNano,
-			wireMode: apimartStillJSONEdit, format: "png",
+			wireMode: apimartStillJSONEdit, format: "png", wantSize: "1K",
 			client:   map[string]any{"output_format": "png", "size": "1:1", "resolution": "1K"},
 			provider: map[string]any{"output_format": "png", "size": "1:1", "resolution": "1K"},
 		},
 		{
 			name: "nano multipart edit keeps JPEG, reference precision and thinking options", model: openAIImagesAPIMartTestNano,
-			wireMode: apimartStillMultipartEdit, format: "jpeg", imageInput: 70,
+			wireMode: apimartStillMultipartEdit, format: "jpeg", imageInput: 70, wantSize: "1K",
 			client:   map[string]any{"output_format": "jpeg", "background": "opaque", "media_resolution": "low", "thinking_level": "minimal", "nsfw_check": true},
 			provider: map[string]any{"output_format": "jpeg", "background": "opaque", "media_resolution": "low", "thinking_level": "minimal", "nsfw_check": true},
 		},
 		{
 			name: "nano accepts a matching multipart PNG mask", model: openAIImagesAPIMartTestNano,
-			wireMode: apimartStillMultipartEdit, format: "png", maskPNGSize: 512,
+			wireMode: apimartStillMultipartEdit, format: "png", maskPNGSize: 512, wantSize: "1K", fixtureSize: 512, wantSizeSource: service.ImageSizeSourceInput,
 			client:   map[string]any{"prompt": "", "output_format": "png"},
 			provider: map[string]any{"output_format": "png"},
 			absent:   []string{"size", "resolution", "background"},
 		},
 		{
-			name: "sunburst settles both images from one static task", model: openAIImagesAPIMartTestSunburst,
+			name: "sunburst settles both images from one static task", model: openAIImagesAPIMartTestSunburst, wantSize: "1K",
 			format: "png", requestCount: 2,
 			client: map[string]any{"output_format": "png"}, provider: map[string]any{"output_format": "png"},
 		},
 		{
-			name: "nano settles both images and text tokens from one static task", model: openAIImagesAPIMartTestNano,
+			name: "nano settles both images and text tokens from one static task", model: openAIImagesAPIMartTestNano, wantSize: "4K",
 			format: "png", requestCount: 2,
 			client: map[string]any{"output_format": "png", "resolution": "4K"}, provider: map[string]any{"output_format": "png", "resolution": "4K"},
+		},
+		{
+			name: "nano preserves the requested 8K resolution with its canonical size bucket", model: openAIImagesAPIMartTestNano,
+			format: "png", wantSize: "4K", wantInputSize: "8K", wantSizeSource: service.ImageSizeSourceInput,
+			client: map[string]any{"output_format": "png", "resolution": "8K"}, provider: map[string]any{"output_format": "png", "resolution": "8K"},
 		},
 		{
 			name: "mai rejects JPEG before a provider call", model: openAIImagesAPIMartTestMAI,
@@ -221,6 +254,54 @@ func TestAPIMartStillImageHTTPContract(t *testing.T) {
 	}
 }
 
+func TestAPIMartStillImageOneKUsageAcrossWireFormats(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	models := []string{openAIImagesAPIMartTestSunburst, openAIImagesAPIMartTestMAI, openAIImagesAPIMartTestSeedream, openAIImagesAPIMartTestNano}
+	modes := []struct {
+		name string
+		wire apimartStillWireMode
+	}{
+		{"generation", apimartStillJSONGeneration},
+		{"JSON edit", apimartStillJSONEdit},
+		{"multipart edit", apimartStillMultipartEdit},
+	}
+	for _, model := range models {
+		for _, mode := range modes {
+			t.Run(model+"/"+mode.name, func(t *testing.T) {
+				tc := apimartStillContractCase{
+					model: model, wireMode: mode.wire, format: "png", fixtureSize: 1024, wantSize: "1K",
+					wantSizeSource: service.ImageSizeSourceInput,
+					client:         map[string]any{"size": "1:1", "resolution": "1K"},
+					provider:       map[string]any{"size": "1:1", "resolution": "1K"},
+				}
+				switch model {
+				case openAIImagesAPIMartTestSunburst:
+					tc.provider["resolution"] = "1k"
+				case openAIImagesAPIMartTestMAI:
+					tc.imageOutput = 1024
+					if mode.wire != apimartStillJSONGeneration {
+						tc.provider = nil
+						tc.absent = []string{"size", "resolution"}
+						tc.wantSizeSource = service.ImageSizeSourceOutput
+					}
+				case openAIImagesAPIMartTestSeedream:
+					tc.client = map[string]any{"size": "1K"}
+					tc.provider = map[string]any{"size": "1K"}
+					tc.seedCredits, tc.seedTier, tc.seedPrice = "0.16", "1K", .020
+					tc.wantSizeSource = service.ImageSizeSourceOutput
+					if mode.wire != apimartStillJSONGeneration {
+						tc.seedCredits = "0.224"
+					}
+				case openAIImagesAPIMartTestNano:
+					tc.client["output_format"] = "png"
+					tc.provider["output_format"] = "png"
+				}
+				runAPIMartStillContractCase(t, tc)
+			})
+		}
+	}
+}
+
 func runAPIMartStillContractCase(t *testing.T, tc apimartStillContractCase) {
 	t.Helper()
 	if tc.requestCount == 0 {
@@ -232,12 +313,18 @@ func runAPIMartStillContractCase(t *testing.T, tc apimartStillContractCase) {
 	if tc.wantStatus == 0 {
 		tc.wantStatus = http.StatusOK
 	}
+	if tc.fixtureSize == 0 {
+		tc.fixtureSize = 2
+	}
 	const textInput = 24
 	imageInput := tc.imageInput
 	if imageInput == 0 && tc.wireMode != apimartStillJSONGeneration {
 		imageInput = 300
 	}
-	imageOutput := tc.returnedCount * 700
+	imageOutput := tc.imageOutput
+	if imageOutput == 0 {
+		imageOutput = tc.returnedCount * 700
+	}
 	textOutput := 0
 	mode := service.BillingModeToken
 	if tc.model == openAIImagesAPIMartTestNano {
@@ -306,10 +393,32 @@ func runAPIMartStillContractCase(t *testing.T, tc apimartStillContractCase) {
 	require.NotNil(t, command.UsageLog.BillingMode)
 	require.Equal(t, string(mode), *command.UsageLog.BillingMode)
 	require.InDelta(t, 6.72, command.UsageLog.RateMultiplier, 1e-12)
+	wantTier := tc.wantSize
+	if mode == service.BillingModeImage {
+		wantTier = tc.seedTier
+	}
+	if wantTier == "" {
+		require.Nil(t, command.UsageLog.ImageSize)
+	} else {
+		require.NotNil(t, command.UsageLog.ImageSize)
+		require.Equal(t, wantTier, *command.UsageLog.ImageSize)
+	}
+	if tc.wantInputSize != "" {
+		require.NotNil(t, command.UsageLog.ImageInputSize)
+		require.Equal(t, tc.wantInputSize, *command.UsageLog.ImageInputSize)
+	}
+	if tc.wantOutputSize == "" {
+		require.Nil(t, command.UsageLog.ImageOutputSize)
+	} else {
+		require.NotNil(t, command.UsageLog.ImageOutputSize)
+		require.Equal(t, tc.wantOutputSize, *command.UsageLog.ImageOutputSize)
+	}
+	if tc.wantSizeSource != "" {
+		require.NotNil(t, command.UsageLog.ImageSizeSource)
+		require.Equal(t, tc.wantSizeSource, *command.UsageLog.ImageSizeSource)
+	}
 	var expectedDebit float64
 	if mode == service.BillingModeImage {
-		require.NotNil(t, command.UsageLog.ImageSize)
-		require.Equal(t, tc.seedTier, *command.UsageLog.ImageSize)
 		require.False(t, result.Get("usage").Exists())
 		expected := tc.seedPrice
 		if tc.wireMode != apimartStillJSONGeneration {
@@ -337,7 +446,7 @@ func runAPIMartStillContractCase(t *testing.T, tc apimartStillContractCase) {
 	cdn := upstream.cdn()
 	for i, out := range files {
 		require.Equal(t, apimartStillFixtureURL(i), out.Get("url").String())
-		apimartStillVerifyReturnedFile(t, cdn, out.Get("url").String(), tc.format, tc.transparent)
+		apimartStillVerifyReturnedFile(t, cdn, out.Get("url").String(), tc.format, tc.transparent, tc.fixtureSize)
 	}
 }
 
@@ -478,13 +587,18 @@ func (u *apimartStillContractUpstream) Do(req *http.Request, _ string, accountID
 				u.fileFormat = "jpeg"
 			}
 		}
-		u.imageData = apimartStillFixtureImage(t, u.fileFormat, transparent, 2)
+		u.imageData = apimartStillFixtureImage(t, u.fileFormat, transparent, u.fixture.fixtureSize)
 		data = []map[string]string{{"task_id": apimartStillTestTaskID, "status": "submitted"}}
 	case http.MethodGet:
 		require.Equal(t, "/v1/tasks/"+apimartStillTestTaskID, req.URL.Path)
-		images := make([]map[string][]string, 0, u.fixture.returnedCount)
+		images := make([]map[string]any, 0, u.fixture.returnedCount)
 		for i := 0; i < u.fixture.returnedCount; i++ {
-			images = append(images, map[string][]string{"url": {apimartStillFixtureURL(i)}})
+			item := map[string]any{"url": []string{apimartStillFixtureURL(i)}}
+			if u.fixture.receiptWidth != 0 || u.fixture.receiptHeight != 0 {
+				item["width"] = u.fixture.receiptWidth
+				item["height"] = u.fixture.receiptHeight
+			}
+			images = append(images, item)
 		}
 		task := map[string]any{
 			"id": apimartStillTestTaskID, "status": "completed", "created": 1760000000,
@@ -543,7 +657,7 @@ func (u *apimartStillContractUpstream) cdn() *http.Client {
 	})}
 }
 
-func apimartStillVerifyReturnedFile(t *testing.T, client *http.Client, url, format string, transparent bool) {
+func apimartStillVerifyReturnedFile(t *testing.T, client *http.Client, url, format string, transparent bool, size int) {
 	t.Helper()
 	res, err := client.Get(url)
 	require.NoError(t, err)
@@ -552,7 +666,7 @@ func apimartStillVerifyReturnedFile(t *testing.T, client *http.Client, url, form
 	img, encoding, err := image.Decode(res.Body)
 	require.NoError(t, err)
 	require.Equal(t, format, encoding)
-	require.Equal(t, image.Rect(0, 0, 2, 2), img.Bounds())
+	require.Equal(t, image.Rect(0, 0, size, size), img.Bounds())
 	_, _, _, alpha := img.At(0, 0).RGBA()
 	if transparent {
 		require.Zero(t, alpha, "fixture for a transparent request must preserve alpha")

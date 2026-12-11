@@ -225,13 +225,13 @@ func (s *OpenAIGatewayService) ForwardAPIMartImages(
 	var usage OpenAIUsage
 	var publicUsage map[string]any
 	var seedreamQuote *apimartSeedreamQuote
-	imageSize := parsed.SizeTier
+	seedreamTier := ""
 	if len(seedreamQuotes) > 0 {
 		seedreamQuote = matchAPIMartSeedreamQuote(seedreamQuotes, task.CreditsCost)
 		if seedreamQuote == nil {
 			return nil, apimartImageError(c, http.StatusBadGateway, "apimart_usage_unavailable", "APIMart did not report a Seedream charge that matches the quoted image and reference prices", task.ID, true)
 		}
-		imageSize = seedreamQuote.tier
+		seedreamTier = seedreamQuote.tier
 	} else {
 		usage, err = parseAPIMartImageUsageForModel(task.Usage, references > 0, upstreamModel)
 		if err != nil {
@@ -239,6 +239,7 @@ func (s *OpenAIGatewayService) ForwardAPIMartImages(
 		}
 		publicUsage = apimartPublicImageUsage(usage)
 	}
+	imageSize := resolveAPIMartImageSize(quotedPayload, parsed.Size, task.Sizes, usage.ImageOutputTokens, seedreamTier)
 	if task.Created <= 0 {
 		task.Created = started.Unix()
 	}
@@ -261,18 +262,21 @@ func (s *OpenAIGatewayService) ForwardAPIMartImages(
 	headers.Set("X-Request-Id", task.ID)
 	return &APIMartImageCompletion{
 		Result: &OpenAIForwardResult{
-			RequestID:        task.ID,
-			UpstreamHeaders:  headers,
-			ResponseHeaders:  headers.Clone(),
-			Model:            parsed.Model,
-			UpstreamModel:    upstreamModel,
-			BillingModel:     upstreamModel,
-			UpstreamEndpoint: openAIImagesGenerationsEndpoint,
-			Usage:            usage,
-			Duration:         time.Since(started),
-			ImageCount:       len(task.URLs),
-			ImageSize:        imageSize,
-			ImageInputSize:   parsed.Size,
+			RequestID:          task.ID,
+			UpstreamHeaders:    headers,
+			ResponseHeaders:    headers.Clone(),
+			Model:              parsed.Model,
+			UpstreamModel:      upstreamModel,
+			BillingModel:       upstreamModel,
+			UpstreamEndpoint:   openAIImagesGenerationsEndpoint,
+			Usage:              usage,
+			Duration:           time.Since(started),
+			ImageCount:         len(task.URLs),
+			ImageSize:          imageSize.BillingSize,
+			ImageInputSize:     imageSize.InputSize,
+			ImageOutputSize:    imageSize.OutputSize,
+			ImageSizeSource:    imageSize.Source,
+			ImageSizeBreakdown: imageSize.Breakdown,
 		},
 		Body: responseBody, taskID: task.ID, pricing: pricing, seedreamQuote: seedreamQuote,
 	}, nil
@@ -668,6 +672,7 @@ func parseAPIMartSizePair(size, separator string) (int, int, bool) {
 type apimartImageTaskResult struct {
 	ID          string
 	URLs        []string
+	Sizes       []string
 	Usage       json.RawMessage
 	CreditsCost json.RawMessage
 	Created     int64
@@ -849,6 +854,7 @@ func parseAPIMartImageTask(c *gin.Context, id string, raw json.RawMessage, quant
 		}
 		imageObjects := result.Get("images").Array()
 		urls := make([]string, 0, quantity)
+		sizes := make([]string, 0, quantity)
 		for index, image := range task.Result.Images {
 			if len(image.URLs) != 1 || !uniqueAPIMartJSONObject(imageObjects[index]) {
 				return empty, false, invalidAPIMartImageTask(c, id)
@@ -860,10 +866,13 @@ func parseAPIMartImageTask(c *gin.Context, id string, raw json.RawMessage, quant
 				return empty, false, invalidAPIMartImageTask(c, id)
 			}
 			urls = append(urls, imageURL)
+			if size := apimartReportedImageSize(imageObjects[index]); size != "" {
+				sizes = append(sizes, size)
+			}
 		}
 		var created int64
 		_ = json.Unmarshal(task.Created, &created)
-		return apimartImageTaskResult{ID: id, URLs: urls, Usage: task.Usage, CreditsCost: task.CreditsCost, Created: created}, false, nil
+		return apimartImageTaskResult{ID: id, URLs: urls, Sizes: sizes, Usage: task.Usage, CreditsCost: task.CreditsCost, Created: created}, false, nil
 	default:
 		return empty, false, invalidAPIMartImageTask(c, id)
 	}
